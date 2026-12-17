@@ -1,7 +1,7 @@
 FROM node:20-alpine AS frontend-builder
 WORKDIR /frontend
 COPY frontend/package*.json ./
-RUN npm install
+RUN npm ci
 COPY frontend ./
 RUN npm run build
 
@@ -10,7 +10,10 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    HF_HOME=/root/.cache/huggingface \
     DEVICE=cpu \
+    TORCH_DTYPE=float32 \
+    PRELOAD_MODELS_ON_STARTUP=false \
     ENABLE_RT_DETR=true
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

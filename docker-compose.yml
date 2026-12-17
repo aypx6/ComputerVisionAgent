@@ -7,8 +7,11 @@ services:
     ports:
       - "8000:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
+      - DEVICE=cpu
+      - TORCH_DTYPE=float32
       - PRELOAD_MODELS_ON_STARTUP=false
       - ENABLE_RT_DETR=true
     volumes:
@@ -24,9 +27,11 @@ services:
     ports:
       - "8000:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       - DEVICE=cuda
+      - TORCH_DTYPE=auto
       - PRELOAD_MODELS_ON_STARTUP=true
       - ENABLE_RT_DETR=true
     volumes:

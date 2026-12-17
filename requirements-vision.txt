@@ -1,4 +1,5 @@
-# Install PyTorch for your CPU/GPU first: https://pytorch.org/get-started/locally/
+# Vision model stack (Florence-2, Grounding DINO, RT-DETR)
+# Install CPU or CUDA PyTorch first: https://pytorch.org/get-started/locally/
 torch>=2.5
 torchvision>=0.20
 transformers>=4.51,<5
