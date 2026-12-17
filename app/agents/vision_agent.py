@@ -24,11 +24,11 @@ from app.services.image_preprocessor import (
     map_detections_to_original,
     prepare_for_inference,
 )
-from app.services.scene_analyzer import SceneAnalyzer
 from app.services.targeting import (
     annotate_spatial_and_targets,
     match_target_label,
     parse_targets,
+    summarize_scene,
 )
 
 logger = logging.getLogger("vision_agent.agent")
@@ -81,6 +81,80 @@ class VisionAgent:
         except Exception as exc:
             logger.debug("Dummy kernel warmup pass ignored error: %s", exc)
 
+    def has_loaded_models(self) -> bool:
+        """Return True if preloaded/initialized or at least one engine has loaded on demand."""
+        return bool(
+            self._initialized
+            or self.florence is not None
+            or self.grounding is not None
+            or self.rt_detr is not None
+        )
+
+    def _instantiate_engine(
+        self,
+        attr: str,
+        engine_cls,
+        model_id: str,
+        display_name: str,
+        *,
+        allow_fallback: bool = False,
+    ):
+        try:
+            logger.info("Loading %s...", display_name)
+            engine = engine_cls(model_id)
+            setattr(self, attr, engine)
+            return engine
+        except Exception as exc:
+            if allow_fallback:
+                logger.warning(
+                    "%s unavailable (%s); shifting closed-set queries to Grounding DINO / Florence-2.",
+                    display_name,
+                    exc,
+                )
+                return None
+            raise
+
+    def _ensure_engine(
+        self,
+        attr: str,
+        enabled: bool,
+        engine_cls,
+        model_id: str,
+        display_name: str,
+        *,
+        allow_fallback: bool = False,
+    ):
+        current = getattr(self, attr, None)
+        if current is not None or self._initialized or not enabled:
+            return current
+        with self._load_lock:
+            current = getattr(self, attr, None)
+            if current is None and not self._initialized and enabled:
+                return self._instantiate_engine(
+                    attr, engine_cls, model_id, display_name, allow_fallback=allow_fallback
+                )
+        return getattr(self, attr, None)
+
+    def _ensure_florence(self):
+        return self._ensure_engine(
+            "florence", settings.enable_florence, FlorenceEngine, settings.florence_model_id, "Florence-2"
+        )
+
+    def _ensure_grounding(self):
+        return self._ensure_engine(
+            "grounding", settings.enable_grounding_dino, GroundingDinoEngine, settings.grounding_model_id, "Grounding DINO"
+        )
+
+    def _ensure_rt_detr(self):
+        return self._ensure_engine(
+            "rt_detr",
+            settings.enable_rt_detr,
+            RtDetrEngine,
+            settings.rt_detr_model_id,
+            "RT-DETR fast detector",
+            allow_fallback=bool(settings.enable_florence or settings.enable_grounding_dino),
+        )
+
     def _load_models(self):
         with self._load_lock:
             if self._initialized:
@@ -90,23 +164,17 @@ class VisionAgent:
             # The `is None` guards keep a retry after a partial failure from
             # reloading engines that already loaded successfully.
             if settings.enable_florence and self.florence is None:
-                logger.info("Loading Florence-2...")
-                self.florence = FlorenceEngine(settings.florence_model_id)
+                self._instantiate_engine("florence", FlorenceEngine, settings.florence_model_id, "Florence-2")
             if settings.enable_grounding_dino and self.grounding is None:
-                logger.info("Loading Grounding DINO...")
-                self.grounding = GroundingDinoEngine(settings.grounding_model_id)
+                self._instantiate_engine("grounding", GroundingDinoEngine, settings.grounding_model_id, "Grounding DINO")
             if settings.enable_rt_detr and getattr(self, "rt_detr", None) is None:
-                try:
-                    logger.info("Loading RT-DETR fast detector...")
-                    self.rt_detr = RtDetrEngine(settings.rt_detr_model_id)
-                except Exception as exc:
-                    if self.florence is not None or self.grounding is not None:
-                        logger.warning(
-                            "RT-DETR unavailable (%s); shifting closed-set queries to Grounding DINO / Florence-2.",
-                            exc,
-                        )
-                    else:
-                        raise
+                self._instantiate_engine(
+                    "rt_detr",
+                    RtDetrEngine,
+                    settings.rt_detr_model_id,
+                    "RT-DETR fast detector",
+                    allow_fallback=self.florence is not None or self.grounding is not None,
+                )
             self._initialized = True
 
     def process_image(
@@ -209,11 +277,9 @@ class VisionAgent:
         except Exception:
             pass
 
-        orig_device = settings.device
-        orig_max_side = settings.inference_max_side
+        # Note: keep settings immutable; pass max_side_override & force_cpu directly.
+        eff_max_side = min(int(settings.inference_max_side), 448)
         try:
-            settings.device = "cpu"
-            settings.inference_max_side = min(int(orig_max_side), 448)
             for attr in ("florence", "grounding", "rt_detr"):
                 eng = getattr(self, attr, None)
                 if eng is not None and hasattr(eng, "model") and eng.model is not None and hasattr(eng.model, "to"):
@@ -234,13 +300,12 @@ class VisionAgent:
                     tiling=False,
                     zoom_verify=zoom_verify,
                     tta=False,
+                    max_side_override=eff_max_side,
+                    force_cpu=True,
                 )
         except Exception:
             logger.exception("OOM CPU/reduced-resolution retry also failed")
             return None
-        finally:
-            settings.device = orig_device
-            settings.inference_max_side = orig_max_side
 
     def _select_grounding_candidates(
         self,
@@ -407,20 +472,40 @@ class VisionAgent:
         tiling=None,
         zoom_verify=None,
         tta=None,
+        max_side_override=None,
+        force_cpu=False,
     ):
         total_start = time.perf_counter()
-        self._load_models()
+        if (
+            not self._initialized
+            and not settings.enable_florence
+            and not settings.enable_grounding_dino
+            and not settings.enable_rt_detr
+        ):
+            raise RuntimeError("Enable Florence-2, Grounding DINO, or RT-DETR.")
+
         parsed_targets = parse_targets(query=query, targets=targets)
         targeted = bool(parsed_targets)
-        gpu_available = bool(describe_hardware(settings.device, settings.torch_dtype).get("gpu_available"))
+        gpu_available = False if force_cpu else bool(describe_hardware(settings.device, settings.torch_dtype).get("gpu_available"))
+        florence_available = bool(
+            self.florence is not None or (not self._initialized and settings.enable_florence)
+        )
+        grounding_available = bool(
+            self.grounding is not None or (not self._initialized and settings.enable_grounding_dino)
+        )
+        rtdetr_available = bool(
+            getattr(self, "rt_detr", None) is not None
+            or (not self._initialized and settings.enable_rt_detr)
+        )
         skip_florence_live = bool(
-            live_fast and not targeted and self.grounding is not None and not gpu_available
+            live_fast and not targeted and grounding_available and not gpu_available
         )
 
+        eff_max_side = int(max_side_override) if max_side_override is not None else int(settings.inference_max_side)
         t0 = time.perf_counter()
         prepared = prepare_for_inference(
             image_bgr,
-            max_side=settings.inference_max_side,
+            max_side=eff_max_side,
             image_format=image_format or "decoded",
         )
         inference_image = prepared.inference_bgr
@@ -443,35 +528,54 @@ class VisionAgent:
         proposals, used, warnings, caption = [], [], [], ""
         candidate_labels = list(extra_candidates or [])
 
-        rt_detr = getattr(self, "rt_detr", None)
-        use_rtdetr_fast = bool(
-            rt_detr is not None
+        should_try_rtdetr = bool(
+            rtdetr_available
             and not extra_candidates
             and tta is not True
             and tiling is not True
             and (
+                targeted
+                or live_fast
+                or (profile == "balanced" and not gpu_available)
+                or (not florence_available and not grounding_available)
+            )
+        )
+        rt_detr = None
+        if should_try_rtdetr:
+            try:
+                rt_detr = self._ensure_rt_detr()
+            except Exception as exc:
+                logger.exception("RT-DETR load failed")
+                warnings.append(f"RT-DETR failed: {exc}")
+                rt_detr = None
+
+        use_rtdetr_fast = bool(
+            rt_detr is not None
+            and (
                 (targeted and rt_detr.can_handle_targets(parsed_targets))
                 or (not targeted and (live_fast or (profile == "balanced" and not gpu_available)))
-                or (self.florence is None and self.grounding is None)
+                or (not florence_available and not grounding_available)
             )
         )
 
-        if not use_rtdetr_fast and self.florence and not skip_florence_live and (not targeted or self.grounding is None):
+        if not use_rtdetr_fast and florence_available and not skip_florence_live and (not targeted or not grounding_available):
             t_florence = time.perf_counter()
             try:
-                result = self.florence.analyze(inference_image)
-                caption = result.get("caption", "")
-                candidate_labels = list(dict.fromkeys(
-                    list(result.get("candidates", [])) + candidate_labels
-                ))
-                florence_detections = result.get("detections", [])
-                if targeted:
-                    florence_detections = [
-                        d for d in florence_detections
-                        if match_target_label(d.get("label", ""), parsed_targets) is not None
-                    ]
-                proposals.extend(florence_detections)
-                used.append("Florence-2")
+                florence_eng = self._ensure_florence()
+                if florence_eng is not None:
+                    result = florence_eng.analyze(inference_image)
+                    caption = result.get("caption", "")
+                    candidate_labels = list(dict.fromkeys(
+                        list(result.get("candidates", [])) + candidate_labels
+                    ))
+                    florence_detections = result.get("detections", [])
+                    if targeted:
+                        florence_detections = [
+                            d for d in florence_detections
+                            if match_target_label(d.get("label", ""), parsed_targets) is not None
+                        ]
+                    proposals.extend(florence_detections)
+                    used.append("Florence-2")
             except Exception as exc:
                 logger.exception("Florence-2 failed")
                 warnings.append(f"Florence-2 failed: {exc}")
@@ -487,7 +591,7 @@ class VisionAgent:
                     target_labels=parsed_targets if targeted else None,
                 )
                 used.append("RT-DETR")
-                if targeted and not rt_dets and self.grounding is not None:
+                if targeted and not rt_dets and grounding_available:
                     logger.info("RT-DETR found 0 boxes for targeted query; shifting cleanly to Grounding DINO.")
                     use_rtdetr_fast = False
                 else:
@@ -499,7 +603,7 @@ class VisionAgent:
             finally:
                 timings_ms["rt_detr_ms"] = round((time.perf_counter() - t_rtdetr) * 1000.0, 2)
 
-        if not use_rtdetr_fast and self.grounding:
+        if not use_rtdetr_fast and grounding_available:
             combined_candidates = self._select_grounding_candidates(
                 targeted=targeted,
                 parsed_targets=parsed_targets,
@@ -508,53 +612,57 @@ class VisionAgent:
                 profile=profile,
             )
             t_dino = time.perf_counter()
+            grounding_eng = None
             try:
-                proposals.extend(self.grounding.detect(
-                    image_pil, combined_candidates, box_threshold, text_threshold
-                ))
-                used.append("Grounding DINO")
+                grounding_eng = self._ensure_grounding()
+                if grounding_eng is not None:
+                    proposals.extend(grounding_eng.detect(
+                        image_pil, combined_candidates, box_threshold, text_threshold
+                    ))
+                    used.append("Grounding DINO")
             except Exception as exc:
                 logger.exception("Grounding DINO failed")
                 warnings.append(f"Grounding DINO failed: {exc}")
             finally:
                 timings_ms["grounding_dino_ms"] = round((time.perf_counter() - t_dino) * 1000.0, 2)
 
-            use_tta = (
-                tta is True
-                or (tta is None and settings.enable_tta and profile == "high_recall")
-            )
-            if use_tta and not live_fast:
-                t_tta = time.perf_counter()
-                try:
-                    proposals.extend(
-                        self._run_flipped_tta(image_pil, combined_candidates, box_threshold, text_threshold)
-                    )
-                    used.append("Horizontal-Flip TTA")
-                except Exception as exc:
-                    logger.warning("Horizontal-flip TTA failed: %s", exc)
-                finally:
-                    timings_ms["tta_ms"] = round((time.perf_counter() - t_tta) * 1000.0, 2)
+            if grounding_eng is not None:
+                use_tta = (
+                    tta is True
+                    or (tta is None and settings.enable_tta and profile == "high_recall")
+                )
+                if use_tta and not live_fast:
+                    t_tta = time.perf_counter()
+                    try:
+                        proposals.extend(
+                            self._run_flipped_tta(image_pil, combined_candidates, box_threshold, text_threshold)
+                        )
+                        used.append("Horizontal-Flip TTA")
+                    except Exception as exc:
+                        logger.warning("Horizontal-flip TTA failed: %s", exc)
+                    finally:
+                        timings_ms["tta_ms"] = round((time.perf_counter() - t_tta) * 1000.0, 2)
 
-            use_tiling = (
-                tiling is True
-                or (tiling is None and settings.enable_tiling and profile == "high_recall")
-            )
-            if (
-                use_tiling
-                and not live_fast
-                and max(prepared.original_width, prepared.original_height) > settings.inference_max_side
-            ):
-                t_tile = time.perf_counter()
-                try:
-                    proposals.extend(
-                        self._run_tiled_grounding(prepared, combined_candidates, box_threshold, text_threshold)
-                    )
-                    used.append("Overlapping Tiling")
-                except Exception as exc:
-                    logger.exception("Tiled Grounding DINO failed")
-                    warnings.append(f"Tiled Grounding DINO failed: {exc}")
-                finally:
-                    timings_ms["tiling_ms"] = round((time.perf_counter() - t_tile) * 1000.0, 2)
+                use_tiling = (
+                    tiling is True
+                    or (tiling is None and settings.enable_tiling and profile == "high_recall")
+                )
+                if (
+                    use_tiling
+                    and not live_fast
+                    and max(prepared.original_width, prepared.original_height) > settings.inference_max_side
+                ):
+                    t_tile = time.perf_counter()
+                    try:
+                        proposals.extend(
+                            self._run_tiled_grounding(prepared, combined_candidates, box_threshold, text_threshold)
+                        )
+                        used.append("Overlapping Tiling")
+                    except Exception as exc:
+                        logger.exception("Tiled Grounding DINO failed")
+                        warnings.append(f"Tiled Grounding DINO failed: {exc}")
+                    finally:
+                        timings_ms["tiling_ms"] = round((time.perf_counter() - t_tile) * 1000.0, 2)
 
         if not used:
             raise RuntimeError("All enabled models failed: " + "; ".join(warnings))
@@ -615,7 +723,7 @@ class VisionAgent:
         for i, item in enumerate(detections):
             item["class_id"] = i
 
-        scene = SceneAnalyzer.analyze(detections)
+        scene = summarize_scene(detections)
         if caption:
             scene["description"] = (caption + " " + scene["description"]).strip()
         if not detections and not warnings:

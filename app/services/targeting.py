@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Sequence
 import json
 import re
-from collections.abc import Sequence
 from typing import Optional, Union
 
 from app.services.detection_merger import normalize_label
@@ -12,16 +13,13 @@ from app.services.detection_merger import normalize_label
 _TRAILING_CLAUSES_RE = re.compile(
     r"(?:\b(?:and|or)\s+)?\b(?:verify|check|tell\s+me|determine)\s+(?:if|whether)\b.*$"
     r"|\bwhether\s+(?:it|they|this)\s+is\b.*$"
-    r"|\bis\s+(?:it|this|that)\s+(?:in\s+)?(?:3d|2d|real|flat|physical)\b.*$"
     r"|(?:\b(?:is|are)\s+)?\bin\s+(?:this|the)\s+(?:image|photo|picture|scene|frame)\b.*$"
-    r"|\b(?:is|are)\s+there\b.*$"
-    r"|\b(?:3d\s+or\s+2d|2d\s+or\s+3d|for\s+(?:3d|2d)\s+liveness|liveness)\b.*$",
+    r"|\b(?:is|are)\s+there\b.*$",
     re.IGNORECASE,
 )
 _LEADING_COMMAND_RE = re.compile(
     r"^(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?"
-    r"(?:verify\s+(?:(?:3d|2d)\s+)?liveness\s+(?:of\s+)?|"
-    r"check\s+(?:if|whether)\s+(?:there\s+(?:is|are)\s+)?|"
+    r"(?:check\s+(?:if|whether)\s+(?:there\s+(?:is|are)\s+)?|"
     r"is\s+there\s+|are\s+there\s+|where\s+(?:is|are)\s+|"
     r"how\s+many\s+|"
     r"(?:find|locate|detect|look\s+for|search\s+for|spot|track|count|identify|verify|"
@@ -30,10 +28,6 @@ _LEADING_COMMAND_RE = re.compile(
     re.IGNORECASE,
 )
 _LEADING_COPULA_RE = re.compile(r"^(?:is|are)\s+(?:(?:a|an|the|my)\s+)?", re.IGNORECASE)
-_TRAILING_COPULA_STATE_RE = re.compile(
-    r"\s+(?:in\s+)?(?:3d|2d|real|physical|flat|live|fake|on\s+(?:a\s+)?screen|a\s+photo).*$",
-    re.IGNORECASE,
-)
 _GENERIC_FILLERS = {
     "",
     "it",
@@ -55,9 +49,6 @@ _GENERIC_FILLERS = {
     "photo",
     "picture",
     "frame",
-    "3d",
-    "2d",
-    "liveness",
 }
 
 
@@ -89,7 +80,6 @@ def extract_targets_from_text(text: str) -> list[str]:
             break
         cleaned = updated
     cleaned = _LEADING_COPULA_RE.sub("", cleaned).strip(" ,.;:-")
-    cleaned = _TRAILING_COPULA_STATE_RE.sub("", cleaned).strip(" ,.;:-")
     cleaned = re.sub(r"\s+(?:please)$", "", cleaned, flags=re.IGNORECASE).strip()
 
     if not cleaned:
@@ -107,10 +97,6 @@ def extract_targets_from_text(text: str) -> list[str]:
     return extracted
 
 
-def _split_target_text(text: str) -> list[str]:
-    return extract_targets_from_text(text)
-
-
 def parse_targets(
     query: Optional[str] = None,
     targets: Optional[Union[str, Sequence[str]]] = None,
@@ -120,11 +106,11 @@ def parse_targets(
 
     if targets is not None:
         if isinstance(targets, str):
-            raw_items.extend(_split_target_text(targets))
+            raw_items.extend(extract_targets_from_text(targets))
         elif isinstance(targets, Sequence):
             for item in targets:
                 if isinstance(item, str):
-                    raw_items.extend(_split_target_text(item))
+                    raw_items.extend(extract_targets_from_text(item))
                 elif item is not None:
                     text = " ".join(str(item).split())
                     if text:
@@ -133,7 +119,7 @@ def parse_targets(
             raise ValueError("targets must be a string or a sequence of strings")
 
     if query is not None:
-        raw_items.extend(_split_target_text(str(query)))
+        raw_items.extend(extract_targets_from_text(str(query)))
 
     deduped: list[str] = []
     seen: set[str] = set()
@@ -297,3 +283,20 @@ def annotate_spatial_and_targets(
         target_results.append(entry)
 
     return annotated, any_found, target_results
+
+
+def summarize_scene(detections: list[dict]) -> dict:
+    """Summarize localized detections into object counts and a human-readable string."""
+    if not detections:
+        return {
+            "total_objects": 0,
+            "objects": [],
+            "description": "No objects were confidently localized by the enabled models.",
+        }
+    counts = Counter(x["label"] for x in detections)
+    summary = ", ".join(f"{n} {label}" for label, n in counts.items())
+    return {
+        "total_objects": len(detections),
+        "objects": list(counts),
+        "description": f"Detected {summary}.",
+    }

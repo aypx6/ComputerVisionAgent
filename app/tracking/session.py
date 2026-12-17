@@ -1,9 +1,8 @@
-"""Real-time Detect + Fast OpenCV Optical-Flow Tracking for live camera streams."""
+"""Threaded live camera session pairing background AI detection with optical-flow tracking."""
 
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
 import inspect
 import logging
 import threading
@@ -15,399 +14,10 @@ import numpy as np
 
 from app.config.settings import settings
 from app.services.detection_merger import box_iou, normalize_label
-from app.services.scene_analyzer import SceneAnalyzer
-from app.services.targeting import annotate_spatial_and_targets, match_target_label
+from app.services.targeting import annotate_spatial_and_targets, match_target_label, summarize_scene
+from app.tracking.optical_flow import OpticalFlowBoxTracker, associate_boxes_hungarian
 
 logger = logging.getLogger("vision_agent.live_tracker")
-
-LK_PARAMS = {
-    "winSize": (21, 21),
-    "maxLevel": 3,
-    "criteria": (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03),
-}
-
-
-class _BoxKalmanFilter:
-    """Constant-velocity 6-state Kalman filter tracking [cx, cy, w, h, vx, vy]."""
-
-    _F = np.array(
-        [
-            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.92, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.92],
-        ],
-        dtype=np.float64,
-    )
-    _H = np.eye(4, 6, dtype=np.float64)
-    _Q = np.diag([0.5, 0.5, 0.5, 0.5, 2.0, 2.0])
-    _R = np.diag([0.35, 0.35, 0.8, 0.8])
-    _I6 = np.eye(6, dtype=np.float64)
-
-    def __init__(self, bbox: dict[str, float]) -> None:
-        self.x = self._bbox_to_state(bbox)
-        # High initial velocity covariance allows fast frame-1 acquisition with zero lag,
-        # while smoothing subsequent jitter across frames.
-        self.P = np.diag([0.25, 0.25, 0.5, 0.5, 50.0, 50.0])
-
-    @staticmethod
-    def _bbox_to_state(bbox: dict[str, float]) -> np.ndarray:
-        cx = (float(bbox["x1"]) + float(bbox["x2"])) * 0.5
-        cy = (float(bbox["y1"]) + float(bbox["y2"])) * 0.5
-        w = max(2.0, float(bbox["x2"]) - float(bbox["x1"]))
-        h = max(2.0, float(bbox["y2"]) - float(bbox["y1"]))
-        return np.array([cx, cy, w, h, 0.0, 0.0], dtype=np.float64)
-
-    def update(self, measured_bbox: dict[str, float]) -> dict[str, float]:
-        # Predict step
-        x_pred = self._F @ self.x
-        P_pred = self._F @ self.P @ self._F.T + self._Q
-
-        # Measurement update
-        z = self._bbox_to_state(measured_bbox)[:4]
-        y = z - (self._H @ x_pred)
-        S = self._H @ P_pred @ self._H.T + self._R
-        K = np.linalg.solve(S.T, (P_pred @ self._H.T).T).T
-
-        self.x = x_pred + (K @ y)
-        self.P = (self._I6 - K @ self._H) @ P_pred
-        self.x[2] = max(2.0, self.x[2])
-        self.x[3] = max(2.0, self.x[3])
-
-        cx, cy, bw, bh = float(self.x[0]), float(self.x[1]), float(self.x[2]), float(self.x[3])
-        return {
-            "x1": cx - bw * 0.5,
-            "y1": cy - bh * 0.5,
-            "x2": cx + bw * 0.5,
-            "y2": cy + bh * 0.5,
-        }
-
-
-@dataclass
-class _TrackState:
-    tracking_id: int
-    template: dict[str, Any]
-    bbox: dict[str, float]
-    points: np.ndarray
-    kalman: _BoxKalmanFilter
-    age_frames: int = 0
-    seeded_at: float = 0.0
-
-
-def _extract_box_points(gray: np.ndarray, bbox: dict[str, float]) -> np.ndarray:
-    """Extract corner keypoints inside bbox, falling back to an interior grid."""
-    h, w = gray.shape[:2]
-    x1 = max(0, min(w - 1, int(round(bbox["x1"]))))
-    y1 = max(0, min(h - 1, int(round(bbox["y1"]))))
-    x2 = max(x1 + 2, min(w, int(round(bbox["x2"]))))
-    y2 = max(y1 + 2, min(h, int(round(bbox["y2"]))))
-
-    roi = gray[y1:y2, x1:x2]
-    if roi.size > 0 and (x2 - x1) >= 8 and (y2 - y1) >= 8:
-        corners = cv2.goodFeaturesToTrack(
-            roi,
-            maxCorners=24,
-            qualityLevel=0.01,
-            minDistance=4,
-            blockSize=5,
-        )
-        if corners is not None and len(corners) >= 4:
-            pts = corners.astype(np.float32)
-            pts[:, 0, 0] += float(x1)
-            pts[:, 0, 1] += float(y1)
-            return pts
-
-    # Uniform grid fallback for low-texture surfaces.
-    bw = max(2.0, float(x2 - x1))
-    bh = max(2.0, float(y2 - y1))
-    xs = np.linspace(x1 + 0.15 * bw, x2 - 0.15 * bw, 4, dtype=np.float32)
-    ys = np.linspace(y1 + 0.15 * bh, y2 - 0.15 * bh, 4, dtype=np.float32)
-    grid_x, grid_y = np.meshgrid(xs, ys)
-    return np.stack([grid_x.ravel(), grid_y.ravel()], axis=1).reshape(-1, 1, 2)
-
-
-def _clamp_box(bbox: dict[str, float], width: int, height: int) -> Optional[dict[str, float]]:
-    x1 = max(0.0, min(float(width), float(bbox["x1"])))
-    y1 = max(0.0, min(float(height), float(bbox["y1"])))
-    x2 = max(0.0, min(float(width), float(bbox["x2"])))
-    y2 = max(0.0, min(float(height), float(bbox["y2"])))
-    if (x2 - x1) < 4.0 or (y2 - y1) < 4.0:
-        return None
-    return {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
-
-
-def extract_motion_roi(
-    prev_gray: Optional[np.ndarray],
-    curr_gray: np.ndarray,
-    tracked_boxes: Optional[list[dict[str, float]]] = None,
-    *,
-    diff_thresh: int = 24,
-    margin: int = 24,
-) -> Optional[tuple[int, int, int, int]]:
-    """Compute a tight (x1, y1, x2, y2) active motion ROI on static CCTV feeds when <55% changed."""
-    if prev_gray is None or prev_gray.shape != curr_gray.shape:
-        return None
-    h, w = curr_gray.shape[:2]
-    diff = cv2.absdiff(prev_gray, curr_gray)
-    _, mask = cv2.threshold(diff, diff_thresh, 255, cv2.THRESH_BINARY)
-    ys, xs = np.where(mask > 0)
-    if len(xs) < 25:
-        return None
-    x1 = int(xs.min())
-    y1 = int(ys.min())
-    x2 = int(xs.max())
-    y2 = int(ys.max())
-    for tb in tracked_boxes or []:
-        x1 = min(x1, int(round(float(tb.get("x1", x1)))))
-        y1 = min(y1, int(round(float(tb.get("y1", y1)))))
-        x2 = max(x2, int(round(float(tb.get("x2", x2)))))
-        y2 = max(y2, int(round(float(tb.get("y2", y2)))))
-
-    rx1 = max(0, x1 - margin)
-    ry1 = max(0, y1 - margin)
-    rx2 = min(w, x2 + margin)
-    ry2 = min(h, y2 + margin)
-    area_ratio = float((rx2 - rx1) * (ry2 - ry1)) / float(max(1, w * h))
-    if area_ratio >= 0.55 or (rx2 - rx1) < 48 or (ry2 - ry1) < 48:
-        return None
-    return (rx1, ry1, rx2, ry2)
-
-
-def associate_boxes_hungarian(
-    new_dets: list[dict[str, Any]],
-    prev_dets: list[dict[str, Any]],
-    *,
-    iou_threshold: float = 0.30,
-    same_label_only: bool = True,
-) -> list[tuple[int, int]]:
-    """Optimal bipartite matching between new detections and previous tracks using Hungarian assignment."""
-    if not new_dets or not prev_dets:
-        return []
-    n_new = len(new_dets)
-    n_prev = len(prev_dets)
-    cost = np.ones((n_new, n_prev), dtype=np.float64)
-
-    for i, nd in enumerate(new_dets):
-        n_lbl = normalize_label(str(nd.get("label", "")))
-        for j, pd in enumerate(prev_dets):
-            if same_label_only and normalize_label(str(pd.get("label", ""))) != n_lbl:
-                continue
-            iou = box_iou(nd, pd)
-            if iou >= iou_threshold:
-                cost[i, j] = 1.0 - iou
-
-    matches: list[tuple[int, int]] = []
-    try:
-        from scipy.optimize import linear_sum_assignment
-
-        row_ind, col_ind = linear_sum_assignment(cost)
-        for i, j in zip(row_ind, col_ind):
-            if (1.0 - cost[i, j]) >= iou_threshold and cost[i, j] < 1.0:
-                matches.append((int(i), int(j)))
-        return matches
-    except Exception:
-        used_prev: set[int] = set()
-        for i in range(n_new):
-            best_j = -1
-            best_cost = 1.0 - iou_threshold + 1e-9
-            for j in range(n_prev):
-                if j in used_prev:
-                    continue
-                if cost[i, j] < best_cost:
-                    best_cost = cost[i, j]
-                    best_j = j
-            if best_j >= 0:
-                used_prev.add(best_j)
-                matches.append((i, best_j))
-        return matches
-
-
-class OpticalFlowBoxTracker:
-    """Tracks bounding boxes frame-to-frame using forward-backward Lucas-Kanade flow."""
-
-    def __init__(
-        self,
-        *,
-        max_fb_error: Optional[float] = None,
-        max_unanchored_frames: Optional[int] = None,
-        max_unanchored_seconds: Optional[float] = None,
-    ) -> None:
-        self.prev_gray: Optional[np.ndarray] = None
-        self.frame_shape: Optional[tuple[int, int]] = None
-        self.tracks: list[_TrackState] = []
-        self._next_id = 1
-        self.max_fb_error = (
-            float(settings.live_fb_max_error)
-            if max_fb_error is None
-            else float(max_fb_error)
-        )
-        self.max_unanchored_frames = (
-            int(settings.live_track_max_frames)
-            if max_unanchored_frames is None
-            else int(max_unanchored_frames)
-        )
-        self.max_unanchored_seconds = (
-            float(settings.live_track_ttl_seconds)
-            if max_unanchored_seconds is None
-            else float(max_unanchored_seconds)
-        )
-
-    def reset(self) -> None:
-        self.prev_gray = None
-        self.frame_shape = None
-        self.tracks = []
-
-    def has_tracks(self) -> bool:
-        return bool(self.tracks)
-
-    def seed_gray(self, gray: np.ndarray, detections: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Initialize tracks from AI detections on a grayscale frame."""
-        self.prev_gray = gray
-        self.frame_shape = gray.shape[:2]
-        self.tracks = []
-
-        now = time.monotonic()
-        height, width = self.frame_shape
-        seeded: list[dict[str, Any]] = []
-        for det in detections:
-            clamped = _clamp_box(det["bounding_box"], width, height)
-            if clamped is None:
-                continue
-            tid = det.get("tracking_id")
-            if tid is None:
-                tid = self._next_id
-                self._next_id += 1
-            pts = _extract_box_points(gray, clamped)
-            template = dict(det)
-            template["tracking_id"] = tid
-            template["bounding_box"] = clamped
-            self.tracks.append(
-                _TrackState(
-                    tracking_id=tid,
-                    template=template,
-                    bbox=dict(clamped),
-                    points=pts,
-                    kalman=_BoxKalmanFilter(clamped),
-                    age_frames=0,
-                    seeded_at=now,
-                )
-            )
-            seeded.append(dict(template))
-        return seeded
-
-    def step_gray(self, curr_gray: np.ndarray) -> list[dict[str, Any]]:
-        """Advance all active tracks from prev_gray to curr_gray with FB-error & TTL checks."""
-        curr_shape = curr_gray.shape[:2]
-        shape_changed = self.frame_shape != curr_shape
-        if self.prev_gray is None or shape_changed or not self.tracks:
-            self.prev_gray = curr_gray
-            self.frame_shape = curr_shape
-            if shape_changed:
-                self.tracks = []
-            return []
-
-        now = time.monotonic()
-        height, width = curr_shape
-        all_pts = np.concatenate([t.points for t in self.tracks], axis=0)
-        next_pts, fwd_status, _ = cv2.calcOpticalFlowPyrLK(
-            self.prev_gray, curr_gray, all_pts, None, **LK_PARAMS
-        )
-        back_pts, bwd_status, _ = cv2.calcOpticalFlowPyrLK(
-            curr_gray, self.prev_gray, next_pts, None, **LK_PARAMS
-        )
-
-        updated_tracks: list[_TrackState] = []
-        results: list[dict[str, Any]] = []
-        offset = 0
-
-        for track in self.tracks:
-            count = len(track.points)
-            old_slice = track.points.reshape(-1, 2)
-            new_slice = next_pts[offset:offset + count].reshape(-1, 2)
-            back_slice = back_pts[offset:offset + count].reshape(-1, 2)
-            fwd_st = fwd_status[offset:offset + count].reshape(-1)
-            bwd_st = bwd_status[offset:offset + count].reshape(-1)
-            offset += count
-
-            track.age_frames += 1
-            if self.max_unanchored_frames > 0 and track.age_frames > self.max_unanchored_frames:
-                continue
-            if self.max_unanchored_seconds > 0 and (now - track.seeded_at) > self.max_unanchored_seconds:
-                continue
-
-            fb_err = np.linalg.norm(back_slice - old_slice, axis=1)
-            in_bounds = (
-                (fwd_st == 1)
-                & (bwd_st == 1)
-                & np.isfinite(new_slice[:, 0])
-                & np.isfinite(new_slice[:, 1])
-                & np.isfinite(fb_err)
-                & (fb_err <= self.max_fb_error)
-                & (new_slice[:, 0] >= 0.0)
-                & (new_slice[:, 0] <= float(width))
-                & (new_slice[:, 1] >= 0.0)
-                & (new_slice[:, 1] <= float(height))
-            )
-            valid_old = old_slice[in_bounds]
-            valid_new = new_slice[in_bounds]
-            if len(valid_new) < 2:
-                continue
-
-            deltas = valid_new - valid_old
-            dx = float(np.median(deltas[:, 0]))
-            dy = float(np.median(deltas[:, 1]))
-
-            scale = 1.0
-            if len(valid_new) >= 4:
-                old_center = np.median(valid_old, axis=0)
-                new_center = np.median(valid_new, axis=0)
-                old_dist = np.linalg.norm(valid_old - old_center, axis=1)
-                new_dist = np.linalg.norm(valid_new - new_center, axis=1)
-                valid_ratios = old_dist > 2.0
-                if np.any(valid_ratios):
-                    raw_scale = float(np.median(new_dist[valid_ratios] / old_dist[valid_ratios]))
-                    scale = max(0.88, min(1.14, raw_scale))
-
-            b = track.bbox
-            cx = (b["x1"] + b["x2"]) * 0.5 + dx
-            cy = (b["y1"] + b["y2"]) * 0.5 + dy
-            half_w = (b["x2"] - b["x1"]) * 0.5 * scale
-            half_h = (b["y2"] - b["y1"]) * 0.5 * scale
-
-            measured_bbox = {
-                "x1": cx - half_w,
-                "y1": cy - half_h,
-                "x2": cx + half_w,
-                "y2": cy + half_h,
-            }
-            filtered_bbox = track.kalman.update(measured_bbox)
-            new_bbox = _clamp_box(filtered_bbox, width, height)
-            if new_bbox is None:
-                continue
-
-            if len(valid_new) < 6:
-                new_points = _extract_box_points(curr_gray, new_bbox)
-            else:
-                new_points = valid_new.reshape(-1, 1, 2).astype(np.float32)
-
-            track.bbox = new_bbox
-            track.points = new_points
-            updated_tracks.append(track)
-
-            item = dict(track.template)
-            item["bounding_box"] = dict(new_bbox)
-            item["tracking_id"] = track.tracking_id
-            results.append(item)
-
-        self.tracks = updated_tracks
-        self.prev_gray = curr_gray
-        return results
-
-    def update(self, frame_bgr: np.ndarray) -> list[dict[str, Any]]:
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-        return self.step_gray(gray)
 
 
 class LiveStreamSession:
@@ -476,6 +86,14 @@ class LiveStreamSession:
             self._completed_ai = None
             self._pending_confirmations = []
             self.tracker.reset()
+
+    @staticmethod
+    def _extract_meta(result: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "inference_mode": result.get("inference_mode", "local"),
+            "models_used": result.get("models_used", []),
+            "warnings": result.get("warnings", []),
+        }
 
     def close(self) -> None:
         with self._lock:
@@ -654,7 +272,6 @@ class LiveStreamSession:
                 confirmed.append(item)
                 continue
 
-            # Weak unconfirmed candidate: check prior pending hits.
             prior_hits = 1
             for cand in self._pending_confirmations:
                 if cand["label"] == norm_lbl and box_iou(det, cand["det"]) >= 0.35:
@@ -698,8 +315,6 @@ class LiveStreamSession:
                         tracked = self.tracker.seed_gray(curr_gray, detections)
                         break
 
-        # Smoothly blend re-anchored AI boxes with live optical-flow tracks using Hungarian assignment
-        # and two-stage ByteTrack-style ID preservation.
         if prev_tracked and tracked:
             high_thresh = float(settings.live_confirm_min_conf)
             high_indices = [
@@ -743,7 +358,9 @@ class LiveStreamSession:
                     }
                     item["bounding_box"] = blended
                 if idx < len(self.tracker.tracks):
-                    self.tracker.tracks[idx].tracking_id = int(item.get("tracking_id") or self.tracker.tracks[idx].tracking_id)
+                    self.tracker.tracks[idx].tracking_id = int(
+                        item.get("tracking_id") or self.tracker.tracks[idx].tracking_id
+                    )
                     self.tracker.tracks[idx].bbox = dict(item["bounding_box"])
                     self.tracker.tracks[idx].template["bounding_box"] = dict(item["bounding_box"])
                     self.tracker.tracks[idx].template["tracking_id"] = self.tracker.tracks[idx].tracking_id
@@ -758,7 +375,6 @@ class LiveStreamSession:
         tracking_mode: str,
         meta: dict[str, Any],
     ) -> dict[str, Any]:
-        # Copy detections so per-frame spatial updates don't mutate tracker templates.
         frame_dets = [{**d, "bounding_box": dict(d["bounding_box"])} for d in detections]
         frame_dets, found, target_results = annotate_spatial_and_targets(
             frame_dets, width, height, targets
@@ -767,7 +383,7 @@ class LiveStreamSession:
             item["class_id"] = i
 
         self._record_memory(frame_dets)
-        scene = SceneAnalyzer.analyze(frame_dets)
+        scene = summarize_scene(frame_dets)
         return {
             "success": True,
             "inference_mode": meta.get("inference_mode", "local"),
@@ -800,8 +416,6 @@ class LiveStreamSession:
             else:
                 completed = None
 
-        # First frame (or right after a target/profile change) runs synchronously
-        # so the client and tests immediately receive real AI detections.
         if need_initial_ai:
             result = self._run_agent(frame_bgr, profile, targets, is_refresh=False)
             with self._lock:
@@ -815,11 +429,7 @@ class LiveStreamSession:
                         for d in result.get("detections", [])
                         if str(d.get("label", "")).strip()
                     ))[:15]
-                    self._last_meta = {
-                        "inference_mode": result.get("inference_mode", "local"),
-                        "models_used": result.get("models_used", []),
-                        "warnings": result.get("warnings", []),
-                    }
+                    self._last_meta = self._extract_meta(result)
                     if self.enable_tracking:
                         self.tracker.seed_gray(curr_gray, result.get("detections", []))
             enriched = dict(result)
@@ -827,14 +437,9 @@ class LiveStreamSession:
             enriched["scene_memory"] = self.get_scene_memory()
             return enriched
 
-        # Re-anchor tracker whenever a background AI pass finishes.
         if completed is not None:
             ai_seq, ai_gray, ai_result, _ = completed
-            self._last_meta = {
-                "inference_mode": ai_result.get("inference_mode", "local"),
-                "models_used": ai_result.get("models_used", []),
-                "warnings": ai_result.get("warnings", []),
-            }
+            self._last_meta = self._extract_meta(ai_result)
             if ai_result.get("success", True):
                 filtered_ai = self._apply_confirmation_hysteresis(
                     ai_result.get("detections", []), targets
@@ -858,7 +463,6 @@ class LiveStreamSession:
                 self._last_meta,
             )
 
-        # Between AI refreshes, track existing boxes smoothly via optical flow.
         detections = self.tracker.step_gray(curr_gray)
         self._enqueue_if_needed(curr_seq, frame_bgr, curr_gray, profile, targets, cfg_ver)
         return self._build_response(

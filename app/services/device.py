@@ -126,26 +126,15 @@ def describe_hardware(
     device_preference: str = "auto",
     dtype_preference: str = "auto",
 ) -> dict[str, Any]:
-    """Return JSON-safe hardware status and auto-tuned batch/resolution recommendations."""
+    """Return JSON-safe hardware status for the active compute device."""
     try:
         runtime = resolve_runtime_device(device_preference, dtype_preference)
-        if runtime.gpu_available:
-            if runtime.vram_gb is not None and runtime.vram_gb >= 20.0:
-                rec_batch, rec_side = 8, 800
-            elif runtime.vram_gb is not None and runtime.vram_gb < 10.0:
-                rec_batch, rec_side = 2, 576
-            else:
-                rec_batch, rec_side = 4, 640
-        else:
-            rec_batch, rec_side = 2, 512
         return {
             "device": runtime.device,
             "dtype": runtime.dtype_name,
             "gpu_available": runtime.gpu_available,
             "gpu_name": runtime.gpu_name,
             "vram_gb": runtime.vram_gb,
-            "recommended_batch_size": rec_batch,
-            "recommended_max_side": rec_side,
         }
     except Exception as exc:
         return {
@@ -154,8 +143,6 @@ def describe_hardware(
             "gpu_available": False,
             "gpu_name": None,
             "vram_gb": None,
-            "recommended_batch_size": 2,
-            "recommended_max_side": 512,
             "error": str(exc),
         }
 

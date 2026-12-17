@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Uplo
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
-from app.api.dependencies import acquire_inference_slot, get_agent
+from app.services.guardrails import acquire_inference_slot, get_agent
 from app.config.settings import settings
 from app.schemas.detection import VisionResponse, WarmupResponse
 from app.services.device import describe_hardware
@@ -180,10 +180,15 @@ async def warmup_models(agent=Depends(get_agent)):
         ) from exc
 
     hardware = describe_hardware(settings.device, settings.torch_dtype)
+    models_loaded = bool(
+        agent.has_loaded_models()
+        if hasattr(agent, "has_loaded_models")
+        else getattr(agent, "_initialized", False)
+    )
     return WarmupResponse(
         success=True,
         agent_name=settings.agent_name,
-        models_loaded=bool(getattr(agent, "_initialized", False)),
+        models_loaded=models_loaded,
         device=str(hardware["device"]),
         dtype=str(hardware["dtype"]),
     )

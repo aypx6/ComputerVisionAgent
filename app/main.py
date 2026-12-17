@@ -33,7 +33,7 @@ _RATE_LIMIT_EXEMPT_PATHS = {"/health", "/ready"}
 
 def _parse_cors_origins(raw: str) -> list[str]:
     origins = [item.strip() for item in (raw or "").split(",") if item.strip()]
-    return origins or ["http://localhost:5500", "http://127.0.0.1:5500"]
+    return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 
 def _resolve_request_id(request: Request) -> str:
@@ -162,7 +162,7 @@ app.add_middleware(
 
 @app.get("/")
 def home():
-    if _CLIENT_DIR.is_dir():
+    if _FRONTEND_DIST_DIR.is_dir():
         return RedirectResponse(url="/ui/")
     return {
         "project": "Universal Open-Vocabulary Computer Vision Agent",
@@ -181,7 +181,11 @@ def health():
 def readiness(request: Request, require_loaded: bool = False):
     agent = getattr(request.app.state, "agent", None)
     gate = getattr(request.app.state, "inference_gate", None)
-    models_loaded = bool(getattr(agent, "_initialized", False))
+    models_loaded = bool(
+        agent.has_loaded_models()
+        if hasattr(agent, "has_loaded_models")
+        else getattr(agent, "_initialized", False)
+    )
     must_be_loaded = require_loaded or settings.preload_models_on_startup
     ready = agent is not None and (not must_be_loaded or models_loaded)
     payload = {
@@ -199,11 +203,16 @@ def model_status(request: Request):
     hardware = describe_hardware(settings.device, settings.torch_dtype)
     agent = getattr(request.app.state, "agent", None)
     gate = getattr(request.app.state, "inference_gate", None)
+    models_loaded = bool(
+        agent.has_loaded_models()
+        if hasattr(agent, "has_loaded_models")
+        else getattr(agent, "_initialized", False)
+    )
     return {
         "agent_name": settings.agent_name,
         "agent_version": settings.agent_version,
         "preload_models_on_startup": settings.preload_models_on_startup,
-        "models_loaded": bool(getattr(agent, "_initialized", False)),
+        "models_loaded": models_loaded,
         "models_load_on_first_request": not settings.preload_models_on_startup,
         "rate_limit_per_minute": settings.rate_limit_per_minute,
         "max_concurrent_inferences": settings.max_concurrent_inferences,
@@ -224,6 +233,6 @@ def model_status(request: Request):
 app.include_router(detection.router, tags=["Detection"])
 app.include_router(camera.router, tags=["Camera"])
 
-_CLIENT_DIR = Path(__file__).resolve().parent.parent / "client"
-if _CLIENT_DIR.is_dir():
-    app.mount("/ui", StaticFiles(directory=str(_CLIENT_DIR), html=True), name="client_ui")
+_FRONTEND_DIST_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+if _FRONTEND_DIST_DIR.is_dir():
+    app.mount("/ui", StaticFiles(directory=str(_FRONTEND_DIST_DIR), html=True), name="studio_ui")

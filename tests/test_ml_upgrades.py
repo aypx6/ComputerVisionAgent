@@ -6,10 +6,9 @@ from app.config.settings import settings
 from app.services.confidence_calibration import (
     calibrate_confidence,
     calibrate_detections,
-    fit_temperature_scaling,
 )
 from app.services.detection_merger import deduplicate
-from app.services.live_tracker import LiveStreamSession, _BoxKalmanFilter
+from app.tracking import LiveStreamSession, _BoxKalmanFilter
 
 
 def test_wbf_fuses_overlapping_boxes_by_confidence():
@@ -126,7 +125,7 @@ def test_confirmation_hysteresis_suppresses_weak_single_frame_noise(monkeypatch)
         session.close()
 
 
-def test_confidence_calibration_temperature_fitting():
+def test_confidence_calibration_scaling():
     assert calibrate_confidence(0.73, 1.0) == 0.73
     softened = calibrate_confidence(0.95, 2.0)
     assert softened is not None and 0.5 < softened < 0.95
@@ -135,8 +134,3 @@ def test_confidence_calibration_temperature_fitting():
     calibrate_detections(dets, {"grounding_dino": 2.0})
     assert dets[0]["raw_confidence"] == 0.90
     assert 0.5 < dets[0]["confidence"] < 0.90
-
-    samples = [(0.95, 1)] * 6 + [(0.95, 0)] * 6
-    fitted = fit_temperature_scaling(samples)
-    assert fitted["temperature"] > 1.0
-    assert fitted["nll_after"] < fitted["nll_before"]

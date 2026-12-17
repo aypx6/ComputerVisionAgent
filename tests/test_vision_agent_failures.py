@@ -85,3 +85,63 @@ def test_concurrent_first_requests_load_models_once(monkeypatch):
     for thread in threads:
         thread.join()
     assert load_count == 1
+
+
+def test_on_demand_lazy_loading_only_loads_needed_engine(monkeypatch):
+    counts = {"florence": 0, "grounding": 0, "rtdetr": 0}
+
+    class SpyFlorence:
+        def __init__(self, model_id):
+            counts["florence"] += 1
+
+        def analyze(self, *args, **kwargs):
+            return {"detections": [], "caption": "", "candidates": []}
+
+    class SpyGrounding:
+        def __init__(self, model_id):
+            counts["grounding"] += 1
+
+        def detect(self, image_pil, labels, box_threshold=0.25, text_threshold=0.2):
+            return [{
+                "label": "dented metal thermos",
+                "confidence": 0.9,
+                "bounding_box": {"x1": 1.0, "y1": 1.0, "x2": 20.0, "y2": 20.0},
+                "source": "Grounding DINO",
+            }]
+
+    class SpyRtDetr:
+        def __init__(self, model_id):
+            counts["rtdetr"] += 1
+
+        def can_handle_targets(self, targets):
+            return not targets
+
+        def detect(self, image_pil, score_threshold=0.35, target_labels=None):
+            return [{
+                "label": "cup",
+                "confidence": 0.92,
+                "bounding_box": {"x1": 2.0, "y1": 2.0, "x2": 18.0, "y2": 18.0},
+                "source": "RT-DETR",
+            }]
+
+    monkeypatch.setattr(agent_module, "FlorenceEngine", SpyFlorence)
+    monkeypatch.setattr(agent_module, "GroundingDinoEngine", SpyGrounding)
+    monkeypatch.setattr(agent_module, "RtDetrEngine", SpyRtDetr)
+    monkeypatch.setattr(agent_module, "describe_hardware", lambda *_args, **_kwargs: {"gpu_available": False, "device": "cpu"})
+    monkeypatch.setattr(settings, "enable_florence", True)
+    monkeypatch.setattr(settings, "enable_grounding_dino", True)
+    monkeypatch.setattr(settings, "enable_rt_detr", True)
+
+    agent = VisionAgent()
+    assert agent.has_loaded_models() is False
+
+    res_balanced = agent.process_image(IMAGE, profile="balanced")
+    assert counts == {"florence": 0, "grounding": 0, "rtdetr": 1}
+    assert agent.has_loaded_models() is True
+    assert agent._initialized is False
+    assert res_balanced["detections"][0]["label"] == "cup"
+
+    res_query = agent.process_image(IMAGE, query="dented metal thermos")
+    assert counts == {"florence": 0, "grounding": 1, "rtdetr": 1}
+    assert res_query["detections"][0]["label"] == "dented metal thermos"
+

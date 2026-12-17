@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any, Iterable, Optional
+from typing import Any, Optional
 
 _EPS = 1e-6
 
@@ -108,61 +108,3 @@ def apply_class_thresholds(
         if float(conf) >= thresh:
             kept.append(det)
     return kept
-
-
-def fit_temperature_scaling(
-    samples: Iterable[tuple[float, int]],
-    *,
-    t_min: float = 0.25,
-    t_max: float = 4.0,
-    steps: int = 151,
-) -> dict[str, float]:
-    """Find optimal positive scalar temperature minimizing binary NLL (log loss) via grid + golden search."""
-    data = [(_prob_to_logit(p), 1 if y else 0) for p, y in samples]
-    if not data:
-        return {"temperature": 1.0, "nll_before": 0.0, "nll_after": 0.0, "sample_count": 0}
-
-    def nll(temp: float) -> float:
-        total = 0.0
-        for logit, label in data:
-            p = _clamp_prob(_sigmoid(logit / temp))
-            total -= label * math.log(p) + (1 - label) * math.log(1.0 - p)
-        return total / len(data)
-
-    nll_before = nll(1.0)
-    grid_vals = [t_min + (t_max - t_min) * i / max(1, steps - 1) for i in range(steps)]
-    best_t = min(grid_vals, key=nll)
-
-    # Local refinement around grid optimum
-    step = (t_max - t_min) / max(1, steps - 1)
-    lo = max(t_min, best_t - step)
-    hi = min(t_max, best_t + step)
-    phi = (math.sqrt(5.0) - 1.0) / 2.0
-    c = hi - phi * (hi - lo)
-    d = lo + phi * (hi - lo)
-    fc, fd = nll(c), nll(d)
-    for _ in range(25):
-        if fc < fd:
-            hi, d, fd = d, c, fc
-            c = hi - phi * (hi - lo)
-            fc = nll(c)
-        else:
-            lo, c, fc = c, d, fd
-            d = lo + phi * (hi - lo)
-            fd = nll(d)
-
-    refined_t = (lo + hi) / 2.0
-    best_nll = nll(refined_t)
-    if nll_before <= best_nll:
-        return {
-            "temperature": 1.0,
-            "nll_before": round(nll_before, 6),
-            "nll_after": round(nll_before, 6),
-            "sample_count": len(data),
-        }
-    return {
-        "temperature": round(refined_t, 4),
-        "nll_before": round(nll_before, 6),
-        "nll_after": round(best_nll, 6),
-        "sample_count": len(data),
-    }

@@ -11,7 +11,7 @@ from app.main import app
 from app.models.grounding_dino_engine import GroundingDinoEngine
 from app.services.confidence_calibration import apply_class_thresholds, parse_class_thresholds
 from app.services.device import describe_hardware, is_oom_error
-from app.services.live_tracker import associate_boxes_hungarian, extract_motion_roi
+from app.tracking import associate_boxes_hungarian
 
 
 def test_trusted_proxy_rate_limit_headers(monkeypatch):
@@ -48,8 +48,8 @@ def test_hardware_smart_switching_oom_and_auto_routing(monkeypatch):
 
     hw = describe_hardware("cpu", "auto")
     assert hw["device"] == "cpu"
-    assert hw["recommended_batch_size"] == 2
-    assert hw["recommended_max_side"] == 512
+    assert hw["dtype"] == "float32"
+    assert hw["gpu_available"] is False
 
     class _RtDetrStub:
         def can_handle_targets(self, _t):
@@ -91,11 +91,11 @@ def test_hardware_smart_switching_oom_and_auto_routing(monkeypatch):
     assert bal_cpu["models_used"] == ["RT-DETR"]
     assert agent.florence.calls == 0
 
-    calls = {"n": 0, "devices": []}
+    calls = {"n": 0, "force_cpu": []}
 
     def _oom_once(image_bgr, profile="comprehensive", **kwargs):
         calls["n"] += 1
-        calls["devices"].append(settings.device)
+        calls["force_cpu"].append(bool(kwargs.get("force_cpu", False)))
         if calls["n"] == 1:
             raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
         return {
@@ -119,12 +119,12 @@ def test_hardware_smart_switching_oom_and_auto_routing(monkeypatch):
     )
     rec = agent.process_image(np.zeros((120, 160, 3), dtype=np.uint8))
     assert calls["n"] == 2
-    assert calls["devices"][1] == "cpu"
+    assert calls["force_cpu"] == [False, True]
     assert rec["compute"]["compute_target"] == "local_cpu"
     assert any("CUDA OOM recovery" in w for w in rec["warnings"])
 
 
-def test_speed_threshold_scaling_token_cache_and_motion_roi():
+def test_speed_threshold_scaling_and_token_cache():
     clean_settings = Settings(_env_file=None)
     assert clean_settings.balanced_box_threshold == 0.35
     assert clean_settings.comprehensive_box_threshold == 0.30
@@ -180,9 +180,3 @@ def test_speed_threshold_scaling_token_cache_and_motion_roi():
     )
     assert batch_used["n"] == 4
     assert res_tiled["detections"] == []
-
-    prev_g = np.zeros((240, 320), dtype=np.uint8)
-    curr_g = np.zeros((240, 320), dtype=np.uint8)
-    curr_g[50:110, 60:130] = 200
-    roi = extract_motion_roi(prev_g, curr_g)
-    assert roi is not None and roi[2] > roi[0] and roi[3] > roi[1]

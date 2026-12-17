@@ -8,7 +8,7 @@ from app.agents.vision_agent import VisionAgent
 from app.config.settings import settings
 from app.main import app
 from app.services.image_preprocessor import generate_overlapping_tiles
-from app.services.live_tracker import LiveStreamSession
+from app.tracking import LiveStreamSession
 
 
 def _make_image(width: int = 900, height: int = 700) -> np.ndarray:

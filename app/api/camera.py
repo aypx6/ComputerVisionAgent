@@ -4,12 +4,11 @@ import logging
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from starlette.concurrency import run_in_threadpool
 
-from app.api.dependencies import get_agent
 from app.config.settings import settings
-from app.services.guardrails import WebSocketStreamLimiter
+from app.services.guardrails import WebSocketStreamLimiter, get_agent
 from app.services.image_preprocessor import decode_image_bytes
-from app.services.live_tracker import LiveStreamSession
 from app.services.targeting import parse_targets
+from app.tracking import LiveStreamSession
 
 logger = logging.getLogger("vision_agent.camera")
 router = APIRouter()

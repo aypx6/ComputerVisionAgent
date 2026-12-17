@@ -1,6 +1,30 @@
-"""Draw object pointer lines, anchor dots, and clean tag pills."""
+"""Render clean color-coded bounding boxes, corner brackets, and collision-free pills."""
 
 import cv2
+
+# BGR equivalents of the frontend CLASS_PALETTE for consistent styling.
+_CLASS_PALETTE_BGR = [
+    (191, 212, 45),   # teal
+    (248, 189, 56),   # sky
+    (250, 139, 167),  # violet
+    (128, 222, 74),   # green
+    (133, 113, 251),  # rose
+    (238, 211, 34),   # cyan
+    (252, 132, 192),  # purple
+    (53, 230, 163),   # lime
+]
+_TARGET_BGR = (11, 158, 245)  # amber #f59e0b
+_DARK_INK = (12, 16, 26)
+
+
+def _class_color(label: str, is_target: bool) -> tuple[int, int, int]:
+    if is_target:
+        return _TARGET_BGR
+    norm = " ".join(str(label or "").strip().lower().split())
+    h = 0
+    for ch in norm:
+        h = (h * 31 + ord(ch)) & 0xFFFFFFFF
+    return _CLASS_PALETTE_BGR[h % len(_CLASS_PALETTE_BGR)]
 
 
 def _boxes_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
@@ -9,119 +33,170 @@ def _boxes_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -
     return ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by
 
 
+def _place_tag(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    tag_w: int,
+    tag_h: int,
+    width: int,
+    height: int,
+    placed_tags: list[tuple[int, int, int, int]],
+) -> tuple[int, int, int, int]:
+    candidates = [
+        (x1, y1 - tag_h - 6),
+        (x1 + 4, y1 + 4),
+        (x1, y2 + 6),
+        (x2 - tag_w, y1 - tag_h - 6),
+    ]
+    max_x = max(4, width - tag_w - 4)
+    max_y = max(4, height - tag_h - 4)
+    for cx, cy in candidates:
+        rx = max(4, min(max_x, cx))
+        ry = max(4, min(max_y, cy))
+        rect = (rx, ry, tag_w, tag_h)
+        if not any(_boxes_overlap(rect, prev) for prev in placed_tags):
+            return rect
+
+    rx = max(4, min(max_x, x1))
+    ry = max(4, min(max_y, y1 - tag_h - 6 if y1 - tag_h - 6 >= 4 else y2 + 6))
+    step = -1 if ry <= y1 else 1
+    for _ in range(6):
+        rect = (rx, ry, tag_w, tag_h)
+        if not any(_boxes_overlap(rect, prev) for prev in placed_tags):
+            return rect
+        nxt = ry + step * (tag_h + 4)
+        if 4 <= nxt <= max_y:
+            ry = nxt
+    return (rx, ry, tag_w, tag_h)
+
+
+def _draw_corner_brackets(img, x1: int, y1: int, x2: int, y2: int, length: int, color, thickness: int):
+    segs = [
+        ((x1, y1 + length), (x1, y1), (x1 + length, y1)),
+        ((x2 - length, y1), (x2, y1), (x2, y1 + length)),
+        ((x1, y2 - length), (x1, y2), (x1 + length, y2)),
+        ((x2 - length, y2), (x2, y2), (x2, y2 - length)),
+    ]
+    for p1, corner, p2 in segs:
+        cv2.line(img, p1, corner, color, thickness, cv2.LINE_AA)
+        cv2.line(img, corner, p2, color, thickness, cv2.LINE_AA)
+
+
 def draw_detections(image, detections, targets=None):
-    """Return a copy of image with pointer lines, anchor dots, and label tags drawn."""
+    """Return a copy of image with tinted boxes, corner brackets, and clean label pills."""
     output = image.copy()
     height, width = output.shape[:2]
+    if width < 2 or height < 2:
+        return output
+
+    overlay = output.copy()
+    parsed_boxes = []
     any_target_match = False
-    placed_tags: list[tuple[int, int, int, int]] = []
 
+    # First pass: soft translucent interior tints blended cleanly in one addWeighted call.
     for item in detections:
-        box = item["bounding_box"]
-        x1 = max(0, min(int(round(box["x1"])), width - 1))
-        y1 = max(0, min(int(round(box["y1"])), height - 1))
-        x2 = max(0, min(int(round(box["x2"])), width - 1))
-        y2 = max(0, min(int(round(box["y2"])), height - 1))
-
-        cx = (x1 + x2) // 2
-        cy = (y1 + y2) // 2
-
-        label = item["label"]
-        confidence = item.get("confidence")
-        tracking_id = item.get("tracking_id")
+        box = item.get("bounding_box") or {}
+        x1 = max(0, min(int(round(box.get("x1", 0))), width - 2))
+        y1 = max(0, min(int(round(box.get("y1", 0))), height - 2))
+        x2 = max(x1 + 1, min(int(round(box.get("x2", x1 + 1))), width - 1))
+        y2 = max(y1 + 1, min(int(round(box.get("y2", y1 + 1))), height - 1))
         is_target = bool(item.get("is_target_match"))
-
-        # Florence-2 region proposals do not expose calibrated detection scores.
-        text = f"{label} {float(confidence):.2f}" if confidence is not None else str(label)
         if is_target:
             any_target_match = True
-            direction = (item.get("spatial") or {}).get("direction")
-            text = text + (f" ({direction})" if direction else "")
-        if tracking_id is not None:
-            text += f" ID:{tracking_id}"
+        color = _class_color(str(item.get("label", "")), is_target)
+        cv2.rectangle(overlay, (x1, y1), (x2, y2), color, -1)
+        parsed_boxes.append((item, x1, y1, x2, y2, is_target, color))
 
-        color = (0, 200, 255) if is_target else (34, 197, 94)
+    if parsed_boxes:
+        alpha = 0.14 if any_target_match else 0.10
+        output = cv2.addWeighted(overlay, alpha, output, 1.0 - alpha, 0.0)
 
-        font_scale = max(0.45, min(0.7, width / 950.0))
-        thickness = 2 if width >= 480 else 1
-        (tw, th), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
-        pad_x = 8
-        pad_y = 6
-        tag_w = min(max(24, width - 12), tw + pad_x * 2)
-        tag_h = th + baseline + pad_y * 2
+    placed_tags: list[tuple[int, int, int, int]] = []
+    font_scale = max(0.40, min(0.68, width / 960.0))
+    font_thick = 2 if width >= 540 else 1
 
-        go_left = cx > int(width * 0.58)
-        go_down = cy < int(height * 0.25)
-        step_x = max(18, int(round(width * 0.05)))
-        step_y = max(18, int(round(height * 0.06)))
+    # Second pass: crisp dark-backed frames, corner brackets, reticles, and label pills.
+    for item, x1, y1, x2, y2, is_target, color in parsed_boxes:
+        box_w, box_h = max(2, x2 - x1), max(2, y2 - y1)
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
 
-        tag_x = (cx - step_x - tag_w) if go_left else (cx + step_x)
-        tag_y = (cy + step_y) if go_down else (cy - step_y - tag_h)
-        tag_x = max(4, min(width - tag_w - 4, tag_x))
-        tag_y = max(4, min(height - tag_h - 4, tag_y))
+        cv2.rectangle(output, (x1, y1), (x2, y2), _DARK_INK, 3 if is_target else 2, cv2.LINE_AA)
+        cv2.rectangle(output, (x1, y1), (x2, y2), color, 2 if is_target else 1, cv2.LINE_AA)
 
-        nudge_dir = 1 if go_down else -1
-        for attempt in range(6):
-            cand = (tag_x, tag_y, tag_w, tag_h)
-            if not any(_boxes_overlap(cand, prev) for prev in placed_tags):
-                break
-            next_y = tag_y + nudge_dir * (tag_h + 6)
-            if 4 <= next_y <= height - tag_h - 4:
-                tag_y = next_y
-            else:
-                alt_y = tag_y - nudge_dir * (attempt + 1) * (tag_h + 6)
-                if 4 <= alt_y <= height - tag_h - 4:
-                    tag_y = alt_y
-        placed_tags.append((tag_x, tag_y, tag_w, tag_h))
+        corner_len = max(4, min(20, int(min(box_w, box_h) * 0.24)))
+        _draw_corner_brackets(output, x1, y1, x2, y2, corner_len, _DARK_INK, 4 if is_target else 3)
+        _draw_corner_brackets(output, x1, y1, x2, y2, corner_len, color, 2)
 
-        tag_mid_y = tag_y + tag_h // 2
-        anchor_edge_x = (tag_x + tag_w) if (tag_x + tag_w // 2) < cx else tag_x
-        elbow_offset = max(6, int(round(width * 0.018)))
-        elbow_x = (
-            min(cx, anchor_edge_x + elbow_offset)
-            if anchor_edge_x < cx
-            else max(cx, anchor_edge_x - elbow_offset)
-        )
-
-        # Leader line with subtle dark backing for legibility.
-        cv2.line(output, (cx, cy), (elbow_x, tag_mid_y), (15, 23, 42), 4, cv2.LINE_AA)
-        cv2.line(output, (elbow_x, tag_mid_y), (anchor_edge_x, tag_mid_y), (15, 23, 42), 4, cv2.LINE_AA)
-        cv2.line(output, (cx, cy), (elbow_x, tag_mid_y), color, 2, cv2.LINE_AA)
-        cv2.line(output, (elbow_x, tag_mid_y), (anchor_edge_x, tag_mid_y), color, 2, cv2.LINE_AA)
-
-        dot_r = 5 if is_target else 4
         if is_target:
-            cv2.circle(output, (cx, cy), dot_r + 4, color, 2, cv2.LINE_AA)
-        cv2.circle(output, (cx, cy), dot_r, color, -1, cv2.LINE_AA)
-        cv2.circle(output, (cx, cy), dot_r, (15, 23, 42), 1, cv2.LINE_AA)
+            cv2.circle(output, (cx, cy), 6, _DARK_INK, 2, cv2.LINE_AA)
+            cv2.circle(output, (cx, cy), 6, color, 1, cv2.LINE_AA)
+            cv2.circle(output, (cx, cy), 2, color, -1, cv2.LINE_AA)
 
-        bg_color = color if is_target else (20, 27, 45)
-        txt_color = (10, 15, 25) if is_target else (248, 250, 252)
-        cv2.rectangle(output, (tag_x, tag_y), (tag_x + tag_w, tag_y + tag_h), bg_color, -1)
-        cv2.rectangle(output, (tag_x, tag_y), (tag_x + tag_w, tag_y + tag_h), color, 2)
+        label = str(item.get("label", ""))
+        confidence = item.get("confidence")
+        tracking_id = item.get("tracking_id")
+        parts = [label]
+        if tracking_id is not None:
+            parts.append(f"#{tracking_id}")
+        if confidence is not None:
+            parts.append(f"{int(round(float(confidence) * 100))}%")
+        if is_target:
+            direction = (item.get("spatial") or {}).get("direction")
+            if direction:
+                parts.append(str(direction))
+        text = " | ".join(parts)
+
+        (tw, th), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thick)
+        pad_x, pad_y = 8, 5
+        tag_w = min(max(20, width - 8), tw + pad_x * 2 + 4)
+        tag_h = min(max(16, height - 8), th + baseline + pad_y * 2 + (3 if confidence is not None else 0))
+
+        tx, ty, tw_box, th_box = _place_tag(x1, y1, x2, y2, tag_w, tag_h, width, height, placed_tags)
+        placed_tags.append((tx, ty, tw_box, th_box))
+
+        pill_bg = (14, 18, 30) if not is_target else (24, 18, 8)
+        cv2.rectangle(output, (tx, ty), (tx + tw_box, ty + th_box), pill_bg, -1)
+        cv2.rectangle(output, (tx, ty), (tx + tw_box, ty + th_box), color, 1, cv2.LINE_AA)
+        cv2.rectangle(output, (tx + 1, ty + 2), (min(tx + tw_box - 1, tx + 4), ty + th_box - 2), color, -1)
+
+        if confidence is not None and th_box > 10 and tw_box > 16:
+            conf_clamped = max(0.0, min(1.0, float(confidence)))
+            bar_x1 = tx + 7
+            bar_x2 = max(bar_x1 + 4, tx + tw_box - 6)
+            bar_y = ty + th_box - 3
+            cv2.line(output, (bar_x1, bar_y), (bar_x2, bar_y), (55, 65, 81), 2)
+            fill_x2 = bar_x1 + max(2, int(round((bar_x2 - bar_x1) * conf_clamped)))
+            cv2.line(output, (bar_x1, bar_y), (min(bar_x2, fill_x2), bar_y), color, 2)
+
+        text_color = (224, 247, 255) if is_target else (248, 250, 252)
         cv2.putText(
             output,
             text,
-            (tag_x + pad_x, tag_y + pad_y + th),
+            (tx + pad_x + 2, min(ty + th_box - 4, ty + pad_y + th)),
             cv2.FONT_HERSHEY_SIMPLEX,
             font_scale,
-            txt_color,
-            thickness,
+            text_color,
+            font_thick,
             cv2.LINE_AA,
         )
 
     if targets and not any_target_match:
-        banner = "Target not found: " + ", ".join(str(t) for t in targets)
-        (tw, th), baseline = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
-        cv2.rectangle(output, (8, 8), (min(width - 1, 16 + tw), min(height - 1, 16 + th + baseline)), (20, 27, 45), -1)
+        banner = "Target not localized: " + ", ".join(str(t) for t in targets)
+        (tw, th), baseline = cv2.getTextSize(banner, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
+        bx2 = min(width - 4, 24 + tw)
+        by2 = min(height - 4, 20 + th + baseline)
+        cv2.rectangle(output, (8, 8), (bx2, by2), (16, 20, 34), -1)
+        cv2.rectangle(output, (8, 8), (bx2, by2), _TARGET_BGR, 1, cv2.LINE_AA)
         cv2.putText(
             output,
             banner,
-            (12, min(height - 4, 12 + th)),
+            (15, min(by2 - 4, 15 + th)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.55,
-            (0, 200, 255),
-            2,
+            0.52,
+            (170, 225, 255),
+            1,
             cv2.LINE_AA,
         )
 

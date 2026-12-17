@@ -6,7 +6,7 @@ class Settings(BaseSettings):
     agent_name: str = "vision-agent"
     agent_version: str = "2.0.0"
     cors_allow_origins: str = (
-        "http://localhost:5500,http://127.0.0.1:5500,"
+        "http://localhost:5173,http://127.0.0.1:5173,"
         "http://localhost:8000,http://127.0.0.1:8000"
     )
     preload_models_on_startup: bool = False

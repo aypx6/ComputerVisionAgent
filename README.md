@@ -1,6 +1,6 @@
-# Computer Vision Agent
+# Computer Vision Agent (CVA Studio)
 
-An open-vocabulary computer vision microservice built with FastAPI. It detects, localizes, and tracks objects in the background from **live camera streams** (`WS /camera/ws`) or **static images** (`POST /detect`, `POST /detect/annotated`)—supporting open-scene discovery, natural-language prompt localization, small-object tiling, horizontal-flip TTA, Weighted Boxes Fusion, crop-and-zoom verification, and clean **line-and-tag** visual output.
+An open-vocabulary computer vision microservice and unified studio UI built with **FastAPI**, **React + Vite + Tailwind**, and permissive **MIT / Apache-2.0** vision models. It detects, localizes, and tracks objects in the background from **live camera streams** (`WS /camera/ws`) or **static images** (`POST /detect`, `POST /detect/annotated`).
 
 - **Interactive Swagger API docs (when running):** `http://127.0.0.1:8000/docs`
 
@@ -8,73 +8,72 @@ An open-vocabulary computer vision microservice built with FastAPI. It detects, 
 
 ## Models & Libraries Used
 
-| Capability                               | Chosen Model / Method                               | License    | Role in Pipeline                                                                                                   |
-| :--------------------------------------- | :-------------------------------------------------- | :--------- | :----------------------------------------------------------------------------------------------------------------- |
-| **Open Discovery & Captioning**          | `microsoft/Florence-2-base-ft` (~444 MB)            | MIT        | Runs `<OD>` / `<MORE_DETAILED_CAPTION>` / `<DENSE_REGION_CAPTION>` for unprompted scene discovery.                 |
-| **Zero-Shot Prompt Localization**        | `IDEA-Research/grounding-dino-tiny` (~658 MB)       | Apache-2.0 | Localizes arbitrary user sentences/lists (`"red coffee mug"`, `"map on a wall"`) with chunked prompts & caching.   |
-| **Fast Closed-Set Detection**            | `PekingU/rtdetr_r50vd`                              | Apache-2.0 | High-FPS detector for live open-discovery and matching closed-set targets, falling back to Grounding DINO cleanly. |
-| **Live Inter-Frame Tracking**            | **OpenCV Lucas-Kanade Optical Flow + Kalman Filter**| Apache-2.0 | Tracks moving boxes smoothly between background transformer AI refreshes with FB error filtering & motion gating.   |
+| Capability                    | Chosen Model / Method                                | License    | Role in Pipeline                                                                                                   |
+| :---------------------------- | :--------------------------------------------------- | :--------- | :----------------------------------------------------------------------------------------------------------------- |
+| **Open Discovery**            | `microsoft/Florence-2-base-ft` (~463 MB)             | MIT        | Runs `<OD>` / `<MORE_DETAILED_CAPTION>` / `<DENSE_REGION_CAPTION>` for unprompted scene discovery.                 |
+| **Zero-Shot Localization**    | `IDEA-Research/grounding-dino-tiny` (~689 MB)        | Apache-2.0 | Localizes arbitrary user sentences/lists (`"red coffee mug"`, `"map on a wall"`) with chunked prompts & caching.   |
+| **Fast Closed-Set Detection** | `PekingU/rtdetr_r50vd` (~172 MB)                     | Apache-2.0 | High-FPS detector for live open-discovery and matching closed-set targets, falling back to Grounding DINO cleanly. |
+| **Live Inter-Frame Tracking** | **OpenCV Lucas-Kanade Optical Flow + Kalman Filter** | Apache-2.0 | Tracks moving boxes smoothly between background transformer AI refreshes with FB error filtering & motion gating.   |
+| **Unified Studio UI**         | **React 18 + Vite + Tailwind CSS** (`frontend/`)     | MIT        | Single-workspace UI combining Live Camera and Image Studio, served by FastAPI at `/ui/`.                           |
 
 ---
 
-## Component Overview
+## Architecture Overview
 
-### 1. API & Guardrails ([`app/main.py`](app/main.py), [`app/api/`](app/api))
-- **[`app/main.py`](app/main.py):** Initializes `VisionAgent`, `SlidingWindowRateLimiter`, `InferenceConcurrencyGate`, and `WebSocketStreamLimiter`; supports `PRELOAD_MODELS_ON_STARTUP`, `CORSMiddleware`, `X-Request-ID` tracing, and exposes `/health`, `/ready`, and `/models/status`.
-- **[`app/api/dependencies.py`](app/api/dependencies.py):** `acquire_inference_slot` bounds concurrent heavy inferences (`MAX_CONCURRENT_INFERENCES`), failing fast with HTTP `503` + `Retry-After: 1` when saturated.
-- **[`app/api/detection.py`](app/api/detection.py):** `POST /detect`, `POST /detect/annotated`, and `POST /warmup` with upload MIME/byte/pixel guards.
-- **[`app/api/camera.py`](app/api/camera.py):** `WS /camera/ws` live video stream accepting binary JPEG frames and mid-stream JSON commands (`targets`, `query`, `profile`, `{"action": "memory"}`).
-
-### 2. Core Vision Orchestrator & Services ([`app/agents/`](app/agents), [`app/models/`](app/models), [`app/services/`](app/services))
-- **[`app/agents/vision_agent.py`](app/agents/vision_agent.py):** Thread-safe lazy/locked loader and local inference orchestrator with CPU/GPU auto-switching, CUDA OOM CPU recovery, overlapping 2×2 tiling, horizontal-flip TTA, and crop-and-zoom verification.
-- **[`app/services/live_tracker.py`](app/services/live_tracker.py):** `OpticalFlowBoxTracker` (`_BoxKalmanFilter` + LK optical flow), Hungarian box association, track confirmation hysteresis, motion-gated AI refresh skipping, and episodic `scene_memory`.
-- **[`app/services/targeting.py`](app/services/targeting.py):** Natural-language `parse_targets`, fuzzy `match_target_label`, and 3×3 spatial indicators.
-- **[`app/services/detection_merger.py`](app/services/detection_merger.py) & [`app/services/confidence_calibration.py`](app/services/confidence_calibration.py):** Prompt chunking, Weighted Boxes Fusion (WBF), cross-label deduplication, and per-engine confidence calibration.
-- **[`app/services/image_preprocessor.py`](app/services/image_preprocessor.py) & [`app/services/visualizer.py`](app/services/visualizer.py):** Decompression-bomb guard (`MAX_IMAGE_PIXELS`), EXIF orientation handling, proportional resize, and OpenCV callout rendering.
-
-### 3. Browser Test UI ([`client/`](client/))
-- `index.html`, `image_test.html`, and `camera_test.html` with drag-and-drop image upload, live camera streaming with automatic front-camera mirroring, interactive object selection (`Point →` / `Point All` / `Clear`), and live CPU/GPU status telemetry.
+1. **API & Guardrails ([`app/main.py`](app/main.py), [`app/api/`](app/api)):**
+   - Exposes `/health`, `/ready`, `/models/status`, `/warmup`, `/detect`, `/detect/annotated`, and `WS /camera/ws`, plus serves the built studio UI at `/ui/`.
+   - Enforces upload MIME/byte/pixel limits, per-IP sliding-window rate limiting (`429`), bounded inference concurrency (`503`), and active WebSocket stream caps (`1008`).
+2. **Modular Live Tracking ([`app/tracking/`](app/tracking)):**
+   - [`kalman.py`](app/tracking/kalman.py): 6-state constant-velocity Kalman box smoother & corner keypoint extraction.
+   - [`optical_flow.py`](app/tracking/optical_flow.py): Forward-backward Lucas-Kanade optical-flow tracker, motion ROI extraction, and Hungarian IoU assignment.
+   - [`session.py`](app/tracking/session.py): `LiveStreamSession` background AI thread, motion-gated refresh skipping, confirmation hysteresis, and episodic `scene_memory`.
+3. **Multi-Model Vision Orchestrator ([`app/agents/vision_agent.py`](app/agents/vision_agent.py)):**
+   - Coordinates Florence-2, Grounding DINO, and RT-DETR with thread-safe CUDA OOM CPU recovery, 2×2 overlapping tiling, horizontal-flip TTA, crop-and-zoom verification, confidence calibration, and WBF/NMS deduplication.
+4. **Unified Studio UI ([`frontend/`](frontend/)):**
+   - Single-workspace React + Vite + Tailwind app switching seamlessly between **Live Camera** and **Image Studio** with prompt chips, interactive object focus, front-camera mirroring, episodic scene memory, and stage-timing telemetry.
 
 ---
 
 ## Quick Start
 
-Python **3.10–3.12** recommended. Install PyTorch for your CPU or CUDA GPU first: https://pytorch.org/get-started/locally/
+Python **3.10–3.12** and Node.js **18+** recommended.
 
+### 1. Backend Setup
 ```bash
 git clone https://github.com/aypx6/ComputerVisionAgent.git
 cd ComputerVisionAgent
-python -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-pip install -r requirements-vision.txt
-# Optional for local test suite:
-pip install -r requirements-dev.txt
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip
+# CPU PyTorch (or choose CUDA from https://pytorch.org/get-started/locally/):
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+pip install -r requirements.txt -r requirements-vision.txt
 cp .env.example .env
+```
+
+### 2. Build the React + Vite + Tailwind UI
+```bash
+cd frontend
+npm install
+npm run build
+cd ..
+```
+
+### 3. Run the Unified Server
+```bash
 uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open `http://127.0.0.1:8000/` in your browser (it serves the UI at `/ui/`, or you can open `/ui/image_test.html` or `/ui/camera_test.html` directly).
+Open `http://127.0.0.1:8000/` in your browser.
 
----
-
-## Endpoint Reference
-
-| Endpoint                 | Purpose                                                                                                   |
-| :----------------------- | :-------------------------------------------------------------------------------------------------------- |
-| `GET /health`            | Process liveness probe (`200 {"status": "healthy"}`), rate-limit exempt                                   |
-| `GET /ready`             | Readiness probe (`200` or `503`); pass `?require_loaded=true` to require loaded weights                   |
-| `GET /models/status`     | Hardware (`device`, `dtype`, `gpu_name`), model switches, `models_loaded`, guardrail limits               |
-| `POST /warmup`           | Eagerly loads model weights (`_load_models()`) before live traffic arrives                                |
-| `POST /detect`           | Core multipart detection (`file`, `profile`, optional `query` / `targets`, `tiling`) -> `VisionResponse`  |
-| `POST /detect/annotated` | Returns annotated JPEG image (`image/jpeg`) with line-and-tag callouts                                    |
-| `WS /camera/ws`          | Binary JPEG stream + dynamic JSON control (`query`, `targets`, `profile`, `{"action": "memory"}`)         |
+*(For frontend hot-reload during UI development, run `cd frontend && npm run dev` alongside Uvicorn and open `http://127.0.0.1:5173/ui/`.)*
 
 ---
 
 ## Testing
 
 ```bash
+pip install -r requirements-dev.txt
 python -m pytest -v
 ```
 
@@ -83,24 +82,20 @@ python -m pytest -v
 ## Repository Structure
 
 ```text
-CVA/
+ComputerVisionAgent/
 ├── app/
-│   ├── agents/vision_agent.py       # Multi-model object detection orchestrator (WBF, TTA, tiling, zoom)
+│   ├── agents/vision_agent.py       # Multi-model orchestrator (WBF, TTA, tiling, zoom, thread-safe OOM recovery)
 │   ├── api/                         # FastAPI routes (detection, camera, concurrency dependencies)
 │   ├── config/settings.py           # Pydantic env configuration
 │   ├── models/                      # Florence-2, Grounding DINO, RT-DETR engines
 │   ├── schemas/detection.py         # Request/response Pydantic schemas
-│   └── services/                    # live_tracker, targeting, detection_merger, calibration, visualizer, guardrails, preprocessor, device
-├── client/                          # Responsive HTML/CSS/JS UI (image analyzer + live camera)
-├── tests/                           # Pytest suite
+│   ├── services/                    # targeting, detection_merger, calibration, visualizer, guardrails, preprocessor, device
+│   └── tracking/                    # Modular live tracking package (kalman, optical_flow, session)
+├── frontend/                        # React + Vite + Tailwind unified studio UI
+├── tests/                           # Pytest suite (59 tests)
 ├── .env.example                     # Configuration template
-├── Dockerfile.cpu / Dockerfile.gpu  # Container images
-├── docker-compose.yml               # CPU / GPU compose services
-├── requirements.txt                 # Core API dependencies
-├── requirements-vision.txt          # Torch / Transformers runtime dependencies
-├── requirements-dev.txt             # Dev & test dependencies
-├── SECURITY.md                      # Deployment & privacy guidance
-└── THIRD_PARTY_NOTICES.md           # Upstream model license notices (MIT / Apache-2.0)
+├── Dockerfile.cpu / Dockerfile.gpu  # Multi-stage Node + Python containers
+└── docker-compose.yml               # CPU / GPU compose services
 ```
 
 ---

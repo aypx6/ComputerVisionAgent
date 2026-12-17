@@ -8,7 +8,7 @@ import numpy as np
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.services.live_tracker import LiveStreamSession, OpticalFlowBoxTracker
+from app.tracking import LiveStreamSession, OpticalFlowBoxTracker
 
 
 def make_textured_frame(box_x: int, box_y: int, width: int = 320, height: int = 240) -> np.ndarray:
@@ -202,7 +202,7 @@ def test_websocket_streams_moving_tracked_boxes():
 
 
 def test_forward_backward_check_filters_bad_points_and_drops_inconsistent_tracks(monkeypatch):
-    from app.services import live_tracker as lt_module
+    from app.tracking import optical_flow as lt_module
 
     tracker = OpticalFlowBoxTracker(max_fb_error=2.0)
     gray0 = cv2.cvtColor(make_textured_frame(40, 40), cv2.COLOR_BGR2GRAY)
