@@ -1,0 +1,17 @@
+venv/
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+*.pyc
+*.pyo
+weights/
+*.mp4
+*.jpg
+*.jpeg
+*.png
+*.log
+*.docx
+.DS_Store
+Thumbs.db
+.vscode/

@@ -1,0 +1,8 @@
+# Install PyTorch for your CPU/GPU first: https://pytorch.org/get-started/locally/
+torch>=2.5
+torchvision>=0.20
+transformers>=4.51,<5
+timm>=1.0
+einops>=0.8
+safetensors>=0.4
+accelerate>=1.0
