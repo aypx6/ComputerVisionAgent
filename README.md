@@ -1,6 +1,6 @@
 # Computer Vision Agent (CVA Studio)
 
-[![CI](https://github.com/aypx6/ComputerVisionAgent/actions/workflows/ci.yml/badge.svg)](https://github.com/aypx6/ComputerVisionAgent/actions/workflows/ci.yml)
+[![CI](https://github.com/aypx6/computer_vision_agent/actions/workflows/ci.yml/badge.svg)](https://github.com/aypx6/computer_vision_agent/actions/workflows/ci.yml)
 
 An open-vocabulary computer vision microservice and unified studio UI built with **FastAPI**, **React + Vite + Tailwind**, and permissive **MIT / Apache-2.0** vision models. It detects, localizes, and tracks objects in **live camera streams** (`WS /camera/ws`) and **static images** (`POST /detect`, `POST /detect/annotated`).
 
@@ -55,8 +55,8 @@ Python **3.10–3.12** and Node.js **18+** recommended.
 
 ### 1. Backend Setup
 ```bash
-git clone https://github.com/aypx6/ComputerVisionAgent.git
-cd ComputerVisionAgent
+git clone https://github.com/aypx6/computer_vision_agent.git
+cd computer_vision_agent
 python3.12 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
@@ -116,7 +116,7 @@ python -m compileall -q app tests
 ## Repository Structure
 
 ```text
-ComputerVisionAgent/
+computer_vision_agent/
 ├── app/
 │   ├── agents/vision_agent.py       # Multi-model orchestrator (lazy loading, tiling, TTA, zoom, OOM recovery)
 │   ├── api/                         # FastAPI endpoints (detection, camera WebSocket)
