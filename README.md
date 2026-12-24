@@ -1,5 +1,7 @@
 # Computer Vision Agent (CVA Studio)
 
+[![CI](https://github.com/aypx6/ComputerVisionAgent/actions/workflows/ci.yml/badge.svg)](https://github.com/aypx6/ComputerVisionAgent/actions/workflows/ci.yml)
+
 An open-vocabulary computer vision microservice and unified studio UI built with **FastAPI**, **React + Vite + Tailwind**, and permissive **MIT / Apache-2.0** vision models. It detects, localizes, and tracks objects in **live camera streams** (`WS /camera/ws`) and **static images** (`POST /detect`, `POST /detect/annotated`).
 
 - **Studio UI (when running):** `http://127.0.0.1:8000/` (redirects to `/ui/`)
