@@ -1,7 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Play, Square, SwitchCamera, Activity } from "lucide-react";
 import { buildWsUrl } from "../lib/api.js";
-import { drawDetectionsOverlay } from "../lib/overlay.js";
+import {
+  drawDetectionsOverlay,
+  hitTestDetection,
+  interpolateDetections,
+  syncHiDpiCanvas,
+} from "../lib/overlay.js";
+import { DetectedChipsBar, OverlayModeToggle } from "./DetectedChipsBar.jsx";
 
 const SEND_INTERVAL_MS = 90;
 
@@ -11,6 +17,7 @@ export default function CameraViewport({
   applySignal,
   selectedLabels,
   showAll,
+  onSelectDetection,
   onFrameResult,
   onError,
 }) {
@@ -20,11 +27,13 @@ export default function CameraViewport({
   const streamRef = useRef(null);
   const socketRef = useRef(null);
   const timerRef = useRef(null);
+  const rafRef = useRef(null);
   const busyRef = useRef(false);
   const lastSentRef = useRef(0);
   const frameTimesRef = useRef([]);
   const aiTimesRef = useRef([]);
   const lastDataRef = useRef(null);
+  const displayedDetsRef = useRef([]);
   const isFrontCameraRef = useRef(false);
   const captureSizeRef = useRef(480);
 
@@ -32,7 +41,11 @@ export default function CameraViewport({
   const [facingMode, setFacingMode] = useState("environment");
   const [captureSize, setCaptureSize] = useState(480);
   const [isFrontCamera, setIsFrontCamera] = useState(false);
+  const [overlayMode, setOverlayMode] = useState("full");
+  const [hoveredIndex, setHoveredIndex] = useState(-1);
+  const [liveDetections, setLiveDetections] = useState([]);
   captureSizeRef.current = captureSize;
+
   const [hud, setHud] = useState({
     status: "Idle",
     tone: "muted",
@@ -41,6 +54,9 @@ export default function CameraViewport({
     latencyMs: null,
     trackingMode: "",
   });
+
+  const optionsRef = useRef({});
+  optionsRef.current = { selectedLabels, showAll, hoveredIndex, overlayMode };
 
   const detectFrontCamera = useCallback((stream, requestedFacing) => {
     const track = stream?.getVideoTracks?.()[0];
@@ -53,52 +69,99 @@ export default function CameraViewport({
     return requestedFacing === "user";
   }, []);
 
-  const syncCanvasSizes = useCallback(() => {
+  const syncCaptureCanvas = useCallback(() => {
     const video = videoRef.current;
-    const overlay = overlayRef.current;
     const capture = captureRef.current;
-    if (!video || !overlay || !capture) return;
+    if (!video || !capture) return;
     const vw = video.videoWidth || 640;
     const vh = video.videoHeight || 480;
-    if (overlay.width !== vw || overlay.height !== vh) {
-      overlay.width = vw;
-      overlay.height = vh;
-    }
     const maxDim = Number(captureSizeRef.current) || 480;
     const scale = Math.min(1, maxDim / Math.max(vw, vh));
     capture.width = Math.max(160, Math.round(vw * scale));
     capture.height = Math.max(120, Math.round(vh * scale));
   }, []);
 
-  const redrawOverlay = useCallback(
-    (data = lastDataRef.current, mirror = isFrontCameraRef.current) => {
-      const overlay = overlayRef.current;
-      if (!overlay) return;
-      const ctx = overlay.getContext("2d");
-      if (!data) {
-        ctx.clearRect(0, 0, overlay.width, overlay.height);
+  const renderCanvas = useCallback((detectionsOverride = null) => {
+    const overlay = overlayRef.current;
+    const video = videoRef.current;
+    if (!overlay || !video) return;
+    const rect = video.getBoundingClientRect();
+    const cssW = rect.width || video.videoWidth || 0;
+    const cssH = rect.height || video.videoHeight || 0;
+    if (!cssW || !cssH) return;
+
+    const { width, height, dpr } = syncHiDpiCanvas(overlay, cssW, cssH);
+    const ctx = overlay.getContext("2d");
+    const targetData = lastDataRef.current;
+    if (!targetData) {
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      ctx.restore();
+      return;
+    }
+
+    const frameData = detectionsOverride
+      ? { ...targetData, detections: detectionsOverride }
+      : targetData;
+
+    const opts = optionsRef.current;
+    drawDetectionsOverlay(ctx, width, height, frameData, {
+      dpr,
+      mirrorX: isFrontCameraRef.current,
+      selectedLabels: opts.selectedLabels,
+      showAll: opts.showAll,
+      hoveredIndex: opts.hoveredIndex,
+      overlayMode: opts.overlayMode,
+    });
+  }, []);
+
+  const scheduleAnimation = useCallback(() => {
+    if (rafRef.current) return;
+    const step = () => {
+      rafRef.current = null;
+      const target = lastDataRef.current;
+      if (!target) {
+        displayedDetsRef.current = [];
+        renderCanvas([]);
         return;
       }
-      drawDetectionsOverlay(ctx, overlay.width, overlay.height, data, {
-        mirrorX: mirror,
-        selectedLabels,
-        showAll,
-      });
-    },
-    [selectedLabels, showAll]
-  );
-
-  const redrawOverlayRef = useRef(redrawOverlay);
-  redrawOverlayRef.current = redrawOverlay;
+      const { detections, settled } = interpolateDetections(
+        displayedDetsRef.current,
+        target.detections || [],
+        0.38
+      );
+      displayedDetsRef.current = detections;
+      renderCanvas(detections);
+      if (!settled) {
+        rafRef.current = window.requestAnimationFrame(step);
+      }
+    };
+    rafRef.current = window.requestAnimationFrame(step);
+  }, [renderCanvas]);
 
   useEffect(() => {
-    redrawOverlay();
-  }, [redrawOverlay]);
+    renderCanvas(displayedDetsRef.current.length ? displayedDetsRef.current : null);
+  }, [selectedLabels, showAll, hoveredIndex, overlayMode, renderCanvas]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || typeof ResizeObserver === "undefined") return undefined;
+    const observer = new ResizeObserver(() => {
+      renderCanvas(displayedDetsRef.current.length ? displayedDetsRef.current : null);
+    });
+    observer.observe(video);
+    return () => observer.disconnect();
+  }, [renderCanvas]);
 
   const stopCamera = useCallback(() => {
     if (timerRef.current) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
+    }
+    if (rafRef.current) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
     }
     if (socketRef.current) {
       try {
@@ -118,11 +181,14 @@ export default function CameraViewport({
     }
     busyRef.current = false;
     lastDataRef.current = null;
+    displayedDetsRef.current = [];
     frameTimesRef.current = [];
     aiTimesRef.current = [];
     isFrontCameraRef.current = false;
     setRunning(false);
     setIsFrontCamera(false);
+    setHoveredIndex(-1);
+    setLiveDetections([]);
     setHud({ status: "Idle", tone: "muted", analysisFps: 0, aiFps: 0, latencyMs: null, trackingMode: "" });
     const overlay = overlayRef.current;
     if (overlay) {
@@ -162,10 +228,10 @@ export default function CameraViewport({
           if (err?.name !== "AbortError") throw err;
         }
       }
-      syncCanvasSizes();
+      syncCaptureCanvas();
       return front;
     },
-    [detectFrontCamera, syncCanvasSizes]
+    [detectFrontCamera, syncCaptureCanvas]
   );
 
   const sendFrame = useCallback(() => {
@@ -175,7 +241,7 @@ export default function CameraViewport({
     if (!ws || ws.readyState !== WebSocket.OPEN || busyRef.current || !video || !capture) return;
     if (!video.videoWidth || !video.videoHeight) return;
 
-    syncCanvasSizes();
+    syncCaptureCanvas();
     const ctx = capture.getContext("2d");
     ctx.drawImage(video, 0, 0, capture.width, capture.height);
     busyRef.current = true;
@@ -197,7 +263,7 @@ export default function CameraViewport({
       "image/jpeg",
       0.72
     );
-  }, [syncCanvasSizes]);
+  }, [syncCaptureCanvas]);
 
   const startCamera = async () => {
     try {
@@ -261,7 +327,8 @@ export default function CameraViewport({
         });
 
         lastDataRef.current = data;
-        redrawOverlayRef.current(data, isFrontCameraRef.current);
+        setLiveDetections(data.detections || []);
+        scheduleAnimation();
         onFrameResult?.(data, { analysisFps, aiFps, latencyMs: rtt });
       };
 
@@ -293,9 +360,27 @@ export default function CameraViewport({
   const handleFacingChange = async (nextFacing) => {
     setFacingMode(nextFacing);
     if (running) {
-      const front = await openMediaStream(nextFacing);
-      redrawOverlayRef.current(lastDataRef.current, front);
+      await openMediaStream(nextFacing);
+      renderCanvas(displayedDetsRef.current.length ? displayedDetsRef.current : null);
     }
+  };
+
+  const findLiveHit = (clientX, clientY) => {
+    const overlay = overlayRef.current;
+    const data = lastDataRef.current;
+    if (!overlay || !data?.detections?.length) return -1;
+    const rect = overlay.getBoundingClientRect();
+    const viewData = displayedDetsRef.current.length
+      ? { ...data, detections: displayedDetsRef.current }
+      : data;
+    return hitTestDetection(
+      clientX - rect.left,
+      clientY - rect.top,
+      rect.width,
+      rect.height,
+      viewData,
+      { mirrorX: isFrontCameraRef.current }
+    );
   };
 
   const badgeToneMap = {
@@ -325,6 +410,8 @@ export default function CameraViewport({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <OverlayModeToggle mode={overlayMode} onChange={setOverlayMode} />
+
           <button
             type="button"
             onClick={() => handleFacingChange(facingMode === "environment" ? "user" : "environment")}
@@ -374,23 +461,45 @@ export default function CameraViewport({
         </div>
       </div>
 
-      {/* Video + Canvas Stage */}
+      {/* Shrink-wrapped Video + HiDPI Canvas Stage */}
       <div className="relative flex min-h-[420px] items-center justify-center overflow-hidden rounded-xl border border-slate-800 bg-[#05070c]">
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          muted
-          onLoadedMetadata={syncCanvasSizes}
-          style={{ transform: isFrontCamera ? "scaleX(-1)" : "none" }}
-          className={`max-h-[68vh] w-full object-contain ${running ? "block" : "hidden"}`}
-        />
-        <canvas
-          ref={overlayRef}
-          className={`pointer-events-none absolute inset-0 h-full w-full object-contain ${
+        <div
+          className={`relative inline-block max-w-full leading-none ${
             running ? "block" : "hidden"
           }`}
-        />
+        >
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            onLoadedMetadata={() => {
+              syncCaptureCanvas();
+              renderCanvas(displayedDetsRef.current.length ? displayedDetsRef.current : null);
+            }}
+            style={{ transform: isFrontCamera ? "scaleX(-1)" : "none" }}
+            className="block h-auto max-h-[68vh] w-auto max-w-full select-none"
+          />
+          <canvas
+            ref={overlayRef}
+            onMouseMove={(e) => {
+              const hit = findLiveHit(e.clientX, e.clientY);
+              if (hit !== hoveredIndex) setHoveredIndex(hit);
+            }}
+            onMouseLeave={() => {
+              if (hoveredIndex !== -1) setHoveredIndex(-1);
+            }}
+            onClick={(e) => {
+              const hit = findLiveHit(e.clientX, e.clientY);
+              if (hit >= 0 && lastDataRef.current?.detections?.[hit]) {
+                onSelectDetection?.(hit, lastDataRef.current.detections[hit]);
+              }
+            }}
+            style={{ cursor: hoveredIndex >= 0 ? "pointer" : "default" }}
+            className="absolute inset-0 h-full w-full"
+          />
+        </div>
+
         {!running && (
           <div className="flex flex-col items-center gap-2 p-8 text-center">
             <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 text-teal-400">
@@ -401,12 +510,24 @@ export default function CameraViewport({
             </p>
             <p className="max-w-md text-xs text-slate-400">
               Runs transformer discovery in a background worker while Lucas-Kanade optical flow and
-              Kalman smoothing track every frame continuously.
+              Kalman smoothing track every frame smoothly at 60 FPS.
             </p>
           </div>
         )}
         <canvas ref={captureRef} hidden />
       </div>
+
+      {running && (
+        <DetectedChipsBar
+          detections={liveDetections}
+          isHighlightedFn={(idx, d) => {
+            const norm = String(d.label || "").trim().toLowerCase();
+            return Boolean(d.is_target_match) || selectedLabels.has(norm) || idx === hoveredIndex;
+          }}
+          onHoverIndex={setHoveredIndex}
+          onSelectDetection={onSelectDetection}
+        />
+      )}
     </div>
   );
 }

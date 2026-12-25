@@ -1,18 +1,18 @@
 const CLASS_PALETTE = [
-  { hex: "#2dd4bf", fill: "rgba(45, 212, 191, 0.09)", soft: "rgba(45, 212, 191, 0.28)" },  // teal
-  { hex: "#38bdf8", fill: "rgba(56, 189, 248, 0.09)", soft: "rgba(56, 189, 248, 0.28)" },  // sky
-  { hex: "#a78bfa", fill: "rgba(167, 139, 250, 0.09)", soft: "rgba(167, 139, 250, 0.28)" }, // violet
-  { hex: "#4ade80", fill: "rgba(74, 222, 128, 0.09)", soft: "rgba(74, 222, 128, 0.28)" },  // green
-  { hex: "#fb7185", fill: "rgba(251, 113, 133, 0.09)", soft: "rgba(251, 113, 133, 0.28)" }, // rose
-  { hex: "#22d3ee", fill: "rgba(34, 211, 238, 0.09)", soft: "rgba(34, 211, 238, 0.28)" },  // cyan
-  { hex: "#c084fc", fill: "rgba(192, 132, 252, 0.09)", soft: "rgba(192, 132, 252, 0.28)" }, // purple
-  { hex: "#a3e635", fill: "rgba(163, 230, 53, 0.09)", soft: "rgba(163, 230, 53, 0.28)" },  // lime
+  { hex: "#2dd4bf", fill: "rgba(45, 212, 191, 0.10)", border: "rgba(45, 212, 191, 0.48)" },  // teal
+  { hex: "#38bdf8", fill: "rgba(56, 189, 248, 0.10)", border: "rgba(56, 189, 248, 0.48)" },  // sky
+  { hex: "#a78bfa", fill: "rgba(167, 139, 250, 0.10)", border: "rgba(167, 139, 250, 0.48)" }, // violet
+  { hex: "#4ade80", fill: "rgba(74, 222, 128, 0.10)", border: "rgba(74, 222, 128, 0.48)" },  // green
+  { hex: "#fb7185", fill: "rgba(251, 113, 133, 0.10)", border: "rgba(251, 113, 133, 0.48)" }, // rose
+  { hex: "#22d3ee", fill: "rgba(34, 211, 238, 0.10)", border: "rgba(34, 211, 238, 0.48)" },  // cyan
+  { hex: "#c084fc", fill: "rgba(192, 132, 252, 0.10)", border: "rgba(192, 132, 252, 0.48)" }, // purple
+  { hex: "#a3e635", fill: "rgba(163, 230, 53, 0.10)", border: "rgba(163, 230, 53, 0.48)" },  // lime
 ];
 
 const TARGET_COLOR = {
   hex: "#f59e0b",
   fill: "rgba(245, 158, 11, 0.14)",
-  soft: "rgba(245, 158, 11, 0.36)",
+  border: "rgba(245, 158, 11, 0.85)",
 };
 
 export function getDetectionColor(label, isHighlighted = false) {
@@ -25,6 +25,19 @@ export function getDetectionColor(label, isHighlighted = false) {
   return CLASS_PALETTE[hash % CLASS_PALETTE.length];
 }
 
+export function syncHiDpiCanvas(canvas, cssWidth, cssHeight) {
+  const w = Math.max(1, Math.round(cssWidth || 0));
+  const h = Math.max(1, Math.round(cssHeight || 0));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const backingW = Math.round(w * dpr);
+  const backingH = Math.round(h * dpr);
+  if (canvas.width !== backingW || canvas.height !== backingH) {
+    canvas.width = backingW;
+    canvas.height = backingH;
+  }
+  return { width: w, height: h, dpr };
+}
+
 function mirrorDirection(direction) {
   if (!direction) return "";
   return String(direction)
@@ -33,9 +46,23 @@ function mirrorDirection(direction) {
     .replace(/__LEFT__/g, "right");
 }
 
-function drawRoundedRect(ctx, x, y, w, h, r) {
+function drawRoundedRectPath(ctx, x, y, w, h, r) {
   const radius = Math.max(0, Math.min(r, w / 2, h / 2));
   ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+function appendRoundedSubpath(ctx, x, y, w, h, r) {
+  const radius = Math.max(0, Math.min(r, w / 2, h / 2));
   ctx.moveTo(x + radius, y);
   ctx.lineTo(x + w - radius, y);
   ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
@@ -73,45 +100,57 @@ function drawTargetReticle(ctx, cx, cy, color) {
   ctx.strokeStyle = "rgba(7, 9, 15, 0.85)";
   ctx.lineWidth = 3;
   ctx.beginPath();
-  ctx.arc(cx, cy, 8, 0, Math.PI * 2);
+  ctx.arc(cx, cy, 7, 0, Math.PI * 2);
   ctx.stroke();
 
   ctx.strokeStyle = color;
-  ctx.lineWidth = 1.6;
+  ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.arc(cx, cy, 8, 0, Math.PI * 2);
-  ctx.moveTo(cx - 12, cy);
-  ctx.lineTo(cx - 5, cy);
-  ctx.moveTo(cx + 5, cy);
-  ctx.lineTo(cx + 12, cy);
-  ctx.moveTo(cx, cy - 12);
-  ctx.lineTo(cx, cy - 5);
-  ctx.moveTo(cx, cy + 5);
-  ctx.lineTo(cx, cy + 12);
+  ctx.arc(cx, cy, 7, 0, Math.PI * 2);
+  ctx.moveTo(cx - 11, cy);
+  ctx.lineTo(cx - 4.5, cy);
+  ctx.moveTo(cx + 4.5, cy);
+  ctx.lineTo(cx + 11, cy);
+  ctx.moveTo(cx, cy - 11);
+  ctx.lineTo(cx, cy - 4.5);
+  ctx.moveTo(cx, cy + 4.5);
+  ctx.lineTo(cx, cy + 11);
   ctx.stroke();
 
   ctx.fillStyle = color;
   ctx.beginPath();
-  ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
+  ctx.arc(cx, cy, 2.2, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 }
 
-function rectsOverlap(a, b) {
-  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+function rectsOverlap(a, b, gap = 3) {
+  return (
+    a.x < b.x + b.w + gap &&
+    a.x + a.w + gap > b.x &&
+    a.y < b.y + b.h + gap &&
+    a.y + a.h + gap > b.y
+  );
 }
 
 function placeLabelRect(x1, y1, x2, y2, tagW, tagH, width, height, placedTags) {
   const candidates = [
-    { x: x1, y: y1 - tagH - 6, dir: -1 },
-    { x: x1 + 6, y: y1 + 6, dir: 1 },
-    { x: x1, y: y2 + 6, dir: 1 },
-    { x: x2 - tagW, y: y1 - tagH - 6, dir: -1 },
+    { x: x1, y: y1 - tagH - 6 },
+    { x: x1 + 6, y: y1 + 6 },
+    { x: x1, y: y2 + 6 },
+    { x: x2 - tagW, y: y1 - tagH - 6 },
+    { x: x2 - tagW, y: y2 + 6 },
+    { x: x2 + 6, y: y1 },
+    { x: x1 - tagW - 6, y: y1 },
+    { x: x1 + 6, y: y2 - tagH - 6 },
   ];
 
+  const maxX = Math.max(6, width - tagW - 6);
+  const maxY = Math.max(6, height - tagH - 6);
+
   for (const cand of candidates) {
-    const clampedX = Math.max(6, Math.min(width - tagW - 6, cand.x));
-    const clampedY = Math.max(6, Math.min(height - tagH - 6, cand.y));
+    const clampedX = Math.max(6, Math.min(maxX, cand.x));
+    const clampedY = Math.max(6, Math.min(maxY, cand.y));
     const rect = { x: clampedX, y: clampedY, w: tagW, h: tagH };
     if (!placedTags.some((p) => rectsOverlap(rect, p))) {
       return rect;
@@ -119,18 +158,34 @@ function placeLabelRect(x1, y1, x2, y2, tagW, tagH, width, height, placedTags) {
   }
 
   const base = {
-    x: Math.max(6, Math.min(width - tagW - 6, x1)),
-    y: Math.max(6, Math.min(height - tagH - 6, y1 - tagH - 6 >= 6 ? y1 - tagH - 6 : y2 + 6)),
+    x: Math.max(6, Math.min(maxX, x1)),
+    y: Math.max(6, Math.min(maxY, y1 - tagH - 6 >= 6 ? y1 - tagH - 6 : y2 + 6)),
     w: tagW,
     h: tagH,
   };
-  const step = base.y <= y1 ? -1 : 1;
-  for (let attempt = 0; attempt < 6; attempt++) {
-    if (!placedTags.some((p) => rectsOverlap(base, p))) break;
-    const nextY = base.y + step * (tagH + 5);
-    if (nextY >= 6 && nextY + tagH <= height - 6) base.y = nextY;
+  const primaryDir = base.y <= y1 ? -1 : 1;
+  for (let step = 1; step <= 8; step++) {
+    for (const dir of [primaryDir, -primaryDir]) {
+      const nextY = base.y + dir * step * (tagH + 4);
+      if (nextY < 6 || nextY > maxY) continue;
+      const cand = { ...base, y: nextY };
+      if (!placedTags.some((p) => rectsOverlap(cand, p))) {
+        return cand;
+      }
+    }
   }
   return base;
+}
+
+function closestBoxPoint(rect, x1, y1, x2, y2) {
+  const rx = rect.x + rect.w / 2;
+  const ry = rect.y + rect.h / 2;
+  const bx = Math.max(x1, Math.min(x2, rx));
+  const by = Math.max(y1, Math.min(y2, ry));
+  const px = Math.max(rect.x, Math.min(rect.x + rect.w, bx));
+  const py = Math.max(rect.y, Math.min(rect.y + rect.h, by));
+  const dist = Math.hypot(bx - px, by - py);
+  return { px, py, bx, by, dist };
 }
 
 export function scaleDetectionBoxes(width, height, data, mirrorX = false) {
@@ -138,8 +193,8 @@ export function scaleDetectionBoxes(width, height, data, mirrorX = false) {
   const info = data.image_info || {};
   const srcW = Number(info.original_width) || width;
   const srcH = Number(info.original_height) || height;
-  const scaleX = width / srcW;
-  const scaleY = height / srcH;
+  const scaleX = width / Math.max(1, srcW);
+  const scaleY = height / Math.max(1, srcH);
 
   return data.detections
     .map((d, idx) => {
@@ -165,11 +220,94 @@ export function scaleDetectionBoxes(width, height, data, mirrorX = false) {
     .filter(Boolean);
 }
 
+export function hitTestDetection(cssX, cssY, cssWidth, cssHeight, data, options = {}) {
+  if (!data?.detections?.length || !cssWidth || !cssHeight) return -1;
+  const boxes = scaleDetectionBoxes(cssWidth, cssHeight, data, Boolean(options.mirrorX));
+  const hits = boxes
+    .filter((b) => cssX >= b.x1 && cssX <= b.x2 && cssY >= b.y1 && cssY <= b.y2)
+    .sort((a, b) => a.w * a.h - b.w * b.h);
+  return hits.length ? hits[0].idx : -1;
+}
+
+export function interpolateDetections(currentDets, targetDets, alpha = 0.36) {
+  if (!Array.isArray(targetDets) || !targetDets.length) {
+    return { detections: [], settled: true };
+  }
+  if (!Array.isArray(currentDets) || !currentDets.length) {
+    return {
+      detections: targetDets.map((d) => ({ ...d, bounding_box: { ...d.bounding_box } })),
+      settled: true,
+    };
+  }
+
+  const usedPrev = new Set();
+  const byTrack = new Map();
+  currentDets.forEach((p, idx) => {
+    if (p.tracking_id != null) byTrack.set(p.tracking_id, { p, idx });
+  });
+
+  let maxDelta = 0;
+  const next = targetDets.map((t) => {
+    let match = null;
+    let matchIdx = -1;
+    if (t.tracking_id != null && byTrack.has(t.tracking_id)) {
+      const entry = byTrack.get(t.tracking_id);
+      if (!usedPrev.has(entry.idx)) {
+        match = entry.p;
+        matchIdx = entry.idx;
+      }
+    }
+    if (!match && t.bounding_box) {
+      const tb = t.bounding_box;
+      const tcx = (tb.x1 + tb.x2) / 2;
+      const tcy = (tb.y1 + tb.y2) / 2;
+      const tNorm = String(t.label || "").trim().toLowerCase();
+      let bestDist = 90;
+      currentDets.forEach((p, idx) => {
+        if (usedPrev.has(idx) || !p.bounding_box) return;
+        if (String(p.label || "").trim().toLowerCase() !== tNorm) return;
+        const pcx = (p.bounding_box.x1 + p.bounding_box.x2) / 2;
+        const pcy = (p.bounding_box.y1 + p.bounding_box.y2) / 2;
+        const dist = Math.hypot(tcx - pcx, tcy - pcy);
+        if (dist < bestDist) {
+          bestDist = dist;
+          match = p;
+          matchIdx = idx;
+        }
+      });
+    }
+
+    if (!match || !match.bounding_box || !t.bounding_box) {
+      return { ...t, bounding_box: { ...t.bounding_box } };
+    }
+    usedPrev.add(matchIdx);
+    const pb = match.bounding_box;
+    const tb = t.bounding_box;
+    const blended = {};
+    for (const k of ["x1", "y1", "x2", "y2"]) {
+      const diff = Number(tb[k]) - Number(pb[k]);
+      maxDelta = Math.max(maxDelta, Math.abs(diff));
+      blended[k] = Math.abs(diff) < 0.35 ? Number(tb[k]) : Number(pb[k]) + diff * alpha;
+    }
+    return { ...t, bounding_box: blended };
+  });
+
+  return { detections: next, settled: maxDelta < 0.45 };
+}
+
 export function drawDetectionsOverlay(ctx, width, height, data, options = {}) {
+  const dpr = Number(options.dpr) || 1;
+  ctx.save();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   if (options.clear !== false) {
     ctx.clearRect(0, 0, width, height);
   }
-  if (!data || !Array.isArray(data.detections)) return;
+
+  const overlayMode = options.overlayMode || "full";
+  if (overlayMode === "off" || !data || !Array.isArray(data.detections)) {
+    ctx.restore();
+    return;
+  }
 
   const mirrorX = Boolean(options.mirrorX);
   const selectedIndices = options.selectedIndices instanceof Set ? options.selectedIndices : new Set();
@@ -188,11 +326,10 @@ export function drawDetectionsOverlay(ctx, width, height, data, options = {}) {
       return selectedIndices.has(idx) || selectedLabels.has(normLabel);
     });
   } else if (hasPromptTargets && !showAll) {
-    const matched = allScaled.filter(({ d }) => Boolean(d.is_target_match));
-    items = matched;
+    items = allScaled.filter(({ d }) => Boolean(d.is_target_match));
   }
 
-  // Subtle spotlight dimming around focused/targeted objects so they pop immediately
+  // Spotlight dimming around focused, hovered, or matched target objects
   const spotlightItems = items.filter(({ d, idx }) => {
     const normLabel = String(d.label || "").trim().toLowerCase();
     return (
@@ -213,9 +350,10 @@ export function drawDetectionsOverlay(ctx, width, height, data, options = {}) {
       const ry = Math.max(0, s.y1 - pad);
       const rw = Math.min(width - rx, s.w + pad * 2);
       const rh = Math.min(height - ry, s.h + pad * 2);
-      ctx.rect(rx, ry, rw, rh);
+      const r = Math.min(10, rw * 0.12, rh * 0.12);
+      appendRoundedSubpath(ctx, rx, ry, rw, rh, r);
     }
-    ctx.fillStyle = "rgba(5, 7, 12, 0.34)";
+    ctx.fillStyle = "rgba(5, 7, 13, 0.40)";
     ctx.fill("evenodd");
     ctx.restore();
   }
@@ -223,24 +361,25 @@ export function drawDetectionsOverlay(ctx, width, height, data, options = {}) {
   if (!items.length && hasPromptTargets && !hasExplicitSelection) {
     ctx.save();
     const banner = `Searching · ${data.targets.join(", ")}`;
-    const fs = Math.max(11, Math.min(13, Math.round(width / 54)));
+    const fs = Math.max(11, Math.min(13, Math.round(width / 46)));
     ctx.font = `600 ${fs}px Inter, system-ui, sans-serif`;
-    const bw = Math.min(width - 24, ctx.measureText(banner).width + 22);
+    const bw = Math.min(width - 24, ctx.measureText(banner).width + 24);
     const bh = fs + 14;
-    drawRoundedRect(ctx, 12, 12, bw, bh, 8);
-    ctx.fillStyle = "rgba(13, 18, 29, 0.88)";
+    drawRoundedRectPath(ctx, 12, 12, bw, bh, 8);
+    ctx.fillStyle = "rgba(10, 15, 28, 0.90)";
     ctx.fill();
-    ctx.strokeStyle = "rgba(245, 158, 11, 0.65)";
+    ctx.strokeStyle = "rgba(245, 158, 11, 0.72)";
     ctx.lineWidth = 1.25;
     ctx.stroke();
     ctx.fillStyle = "#fcd34d";
     ctx.textBaseline = "middle";
-    ctx.fillText(banner, 23, 12 + bh / 2 + 0.5, bw - 22);
+    ctx.fillText(banner, 24, 12 + bh / 2 + 0.5, bw - 24);
+    ctx.restore();
     ctx.restore();
     return;
   }
 
-  // Draw smaller or focused boxes later so they render crisply on top
+  // Draw large background boxes first, smaller/focused boxes last
   const sorted = [...items].sort((a, b) => {
     const aFocus = a.idx === hoveredIndex || Boolean(a.d.is_target_match);
     const bFocus = b.idx === hoveredIndex || Boolean(b.d.is_target_match);
@@ -249,7 +388,7 @@ export function drawDetectionsOverlay(ctx, width, height, data, options = {}) {
   });
 
   const placedTags = [];
-  const fs = Math.max(11, Math.min(14, Math.round(width / 52)));
+  const fs = Math.max(11, Math.min(13, Math.round(width / 54)));
   ctx.font = `600 ${fs}px Inter, system-ui, sans-serif`;
 
   for (const item of sorted) {
@@ -263,87 +402,105 @@ export function drawDetectionsOverlay(ctx, width, height, data, options = {}) {
     const isTarget = isPromptMatch || isSelected || isHovered;
     const palette = getDetectionColor(d.label, isTarget);
 
-    const trackPart = d.tracking_id != null ? ` #${d.tracking_id}` : "";
-    const confValue = d.confidence == null ? null : Math.max(0, Math.min(1, Number(d.confidence)));
-    const confPart = confValue == null ? "" : ` ${(confValue * 100).toFixed(0)}%`;
-    const dirText =
-      isTarget && d.spatial?.direction
-        ? mirrorX
-          ? mirrorDirection(d.spatial.direction)
-          : d.spatial.direction
-        : "";
-    const labelText = `${d.label}${trackPart}${confPart}${dirText ? ` · ${dirText}` : ""}`;
-
-    const padX = 9;
-    const padY = 5;
-    const tw = ctx.measureText(labelText).width;
-    const tagW = Math.min(width - 12, tw + padX * 2 + 6);
-    const tagH = fs + padY * 2 + (confValue != null ? 2 : 0);
-    const tagRect = placeLabelRect(x1, y1, x2, y2, tagW, tagH, width, height, placedTags);
-    placedTags.push(tagRect);
-
     ctx.save();
     const radius = Math.min(10, boxW * 0.12, boxH * 0.12);
-    drawRoundedRect(ctx, x1, y1, boxW, boxH, radius);
+    drawRoundedRectPath(ctx, x1, y1, boxW, boxH, radius);
     ctx.fillStyle = palette.fill;
     ctx.fill();
 
-    // Subtle dark backing halo ensures readability on bright or white surfaces
-    ctx.strokeStyle = "rgba(7, 9, 15, 0.78)";
-    ctx.lineWidth = isTarget ? 4.2 : 3.0;
+    // Dual-stroke halo keeps borders crisp on both dark scenes and bright white backgrounds
+    ctx.strokeStyle = "rgba(5, 7, 13, 0.72)";
+    ctx.lineWidth = isTarget ? 3.8 : 2.6;
     ctx.stroke();
 
-    ctx.strokeStyle = isTarget ? palette.hex : palette.soft;
-    ctx.lineWidth = isTarget ? 2.0 : 1.4;
+    ctx.strokeStyle = isTarget ? palette.hex : palette.border;
+    ctx.lineWidth = isTarget ? 1.8 : 1.25;
     ctx.stroke();
 
-    // Crisp L-shaped corner brackets on every box
-    const cornerLen = Math.max(8, Math.min(22, Math.min(boxW, boxH) * 0.24));
+    // L-shaped corner brackets
+    const cornerLen = Math.max(7, Math.min(20, Math.min(boxW, boxH) * 0.24));
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
-    ctx.strokeStyle = "rgba(7, 9, 15, 0.85)";
-    ctx.lineWidth = isTarget ? 5.2 : 3.8;
+    ctx.strokeStyle = "rgba(5, 7, 13, 0.85)";
+    ctx.lineWidth = isTarget ? 4.8 : 3.4;
     drawCornerBrackets(ctx, x1, y1, x2, y2, cornerLen);
     ctx.strokeStyle = palette.hex;
-    ctx.lineWidth = isTarget ? 2.8 : 2.0;
+    ctx.lineWidth = isTarget ? 2.5 : 1.85;
     drawCornerBrackets(ctx, x1, y1, x2, y2, cornerLen);
 
-    if (isTarget) {
+    if (isTarget && boxW >= 28 && boxH >= 28) {
       drawTargetReticle(ctx, cx, cy, palette.hex);
     }
 
-    // Label pill
-    drawRoundedRect(ctx, tagRect.x, tagRect.y, tagRect.w, tagRect.h, 7);
-    ctx.fillStyle = isTarget ? "rgba(18, 14, 7, 0.94)" : "rgba(10, 15, 28, 0.90)";
-    ctx.fill();
-    ctx.strokeStyle = palette.hex;
-    ctx.lineWidth = isTarget ? 1.6 : 1.25;
-    ctx.stroke();
+    const showLabel = overlayMode === "full" || isTarget;
+    if (showLabel) {
+      const trackPart = d.tracking_id != null ? ` #${d.tracking_id}` : "";
+      const confValue = d.confidence == null ? null : Math.max(0, Math.min(1, Number(d.confidence)));
+      const confPart = confValue == null ? "" : ` ${Math.round(confValue * 100)}%`;
+      const dirText =
+        isTarget && d.spatial?.direction
+          ? mirrorX
+            ? mirrorDirection(d.spatial.direction)
+            : d.spatial.direction
+          : "";
+      const labelText = `${d.label}${trackPart}${confPart}${dirText ? ` · ${dirText}` : ""}`;
 
-    // Colored left accent tab inside pill
-    drawRoundedRect(ctx, tagRect.x + 2, tagRect.y + 3, 3.5, tagRect.h - 6, 2);
-    ctx.fillStyle = palette.hex;
-    ctx.fill();
+      const padX = 9;
+      const padY = 5;
+      const tw = ctx.measureText(labelText).width;
+      const tagW = Math.min(width - 12, tw + padX * 2 + 6);
+      const tagH = fs + padY * 2 + (confValue != null ? 2 : 0);
+      const tagRect = placeLabelRect(x1, y1, x2, y2, tagW, tagH, width, height, placedTags);
+      placedTags.push(tagRect);
 
-    // Confidence micro-bar along bottom edge of pill
-    if (confValue != null) {
-      const barPad = 8;
-      const barMaxW = Math.max(8, tagRect.w - barPad * 2);
-      const barY = tagRect.y + tagRect.h - 3.5;
-      ctx.fillStyle = "rgba(148, 163, 184, 0.25)";
-      ctx.fillRect(tagRect.x + barPad, barY, barMaxW, 2);
+      // Draw subtle leader line back to box perimeter when collision-nudge shifted the tag
+      const link = closestBoxPoint(tagRect, x1, y1, x2, y2);
+      if (link.dist > 10) {
+        ctx.save();
+        ctx.strokeStyle = palette.hex;
+        ctx.globalAlpha = 0.72;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(link.px, link.py);
+        ctx.lineTo(link.bx, link.by);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      drawRoundedRectPath(ctx, tagRect.x, tagRect.y, tagRect.w, tagRect.h, 7);
+      ctx.fillStyle = isTarget ? "rgba(22, 16, 7, 0.94)" : "rgba(10, 15, 28, 0.90)";
+      ctx.fill();
+      ctx.strokeStyle = palette.hex;
+      ctx.lineWidth = isTarget ? 1.5 : 1.15;
+      ctx.stroke();
+
+      drawRoundedRectPath(ctx, tagRect.x + 2, tagRect.y + 3, 3, tagRect.h - 6, 1.5);
       ctx.fillStyle = palette.hex;
-      ctx.fillRect(tagRect.x + barPad, barY, Math.max(3, barMaxW * confValue), 2);
+      ctx.fill();
+
+      if (confValue != null) {
+        const barPad = 8;
+        const barMaxW = Math.max(8, tagRect.w - barPad * 2);
+        const barY = tagRect.y + tagRect.h - 3.5;
+        ctx.fillStyle = "rgba(148, 163, 184, 0.25)";
+        ctx.fillRect(tagRect.x + barPad, barY, barMaxW, 2);
+        ctx.fillStyle = palette.hex;
+        ctx.fillRect(tagRect.x + barPad, barY, Math.max(3, barMaxW * confValue), 2);
+      }
+
+      ctx.fillStyle = isTarget ? "#fef3c7" : "#f8fafc";
+      ctx.textBaseline = "middle";
+      ctx.fillText(
+        labelText,
+        tagRect.x + padX + 2,
+        tagRect.y + (tagRect.h - (confValue != null ? 2 : 0)) / 2,
+        tagRect.w - padX * 2 - 4
+      );
     }
 
-    ctx.fillStyle = isTarget ? "#fef3c7" : "#f1f5f9";
-    ctx.textBaseline = "middle";
-    ctx.fillText(
-      labelText,
-      tagRect.x + padX + 3,
-      tagRect.y + (tagRect.h - (confValue != null ? 2 : 0)) / 2,
-      tagRect.w - padX * 2 - 4
-    );
     ctx.restore();
   }
+
+  ctx.restore();
 }

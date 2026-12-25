@@ -113,6 +113,7 @@ export default function App() {
                 applySignal={applySignal}
                 selectedLabels={selectedLabels}
                 showAll={showAll}
+                onSelectDetection={handleSelectDetection}
                 onFrameResult={(res) => setCameraResult(res)}
                 onError={setError}
               />
@@ -125,7 +126,10 @@ export default function App() {
                 selectedIndices={selectedIndices}
                 showAll={showAll}
                 onSelectDetection={handleSelectDetection}
-                onResult={(res) => setImageResult(res)}
+                onResult={(res) => {
+                  if (!res) handleClearSelection();
+                  setImageResult(res);
+                }}
                 onError={setError}
               />
             )}

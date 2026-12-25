@@ -1,7 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Upload, Sparkles, Download } from "lucide-react";
+import { Upload, Sparkles, Download, Loader2 } from "lucide-react";
 import { detectStaticImage, fetchAnnotatedJpegBlob } from "../lib/api.js";
-import { drawDetectionsOverlay, getDetectionColor, scaleDetectionBoxes } from "../lib/overlay.js";
+import {
+  drawDetectionsOverlay,
+  hitTestDetection,
+  syncHiDpiCanvas,
+} from "../lib/overlay.js";
+import { DetectedChipsBar, OverlayModeToggle } from "./DetectedChipsBar.jsx";
 
 export default function ImageViewport({
   profile,
@@ -20,12 +25,12 @@ export default function ImageViewport({
 
   const [file, setFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState("");
-  const [naturalSize, setNaturalSize] = useState({ width: 0, height: 0 });
   const [lastData, setLastData] = useState(null);
   const [dragOver, setDragOver] = useState(false);
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [hoveredIndex, setHoveredIndex] = useState(-1);
+  const [overlayMode, setOverlayMode] = useState("full");
 
   useEffect(() => {
     return () => {
@@ -35,28 +40,42 @@ export default function ImageViewport({
 
   const redraw = useCallback(() => {
     const canvas = canvasRef.current;
-    const w = naturalSize.width;
-    const h = naturalSize.height;
-    if (!canvas || !w || !h) return;
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
+    const img = imgRef.current;
+    if (!canvas || !img) return;
+    const rect = img.getBoundingClientRect();
+    const cssW = rect.width || img.clientWidth || 0;
+    const cssH = rect.height || img.clientHeight || 0;
+    if (!cssW || !cssH) return;
+
+    const { width, height, dpr } = syncHiDpiCanvas(canvas, cssW, cssH);
     const ctx = canvas.getContext("2d");
     if (!lastData) {
-      ctx.clearRect(0, 0, w, h);
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+      ctx.restore();
       return;
     }
-    drawDetectionsOverlay(ctx, w, h, lastData, {
+    drawDetectionsOverlay(ctx, width, height, lastData, {
+      dpr,
       selectedIndices,
       showAll,
       hoveredIndex,
+      overlayMode,
     });
-  }, [naturalSize, lastData, selectedIndices, showAll, hoveredIndex]);
+  }, [lastData, selectedIndices, showAll, hoveredIndex, overlayMode]);
 
   useEffect(() => {
     redraw();
-  }, [redraw]);
+  }, [redraw, previewUrl]);
+
+  useEffect(() => {
+    const img = imgRef.current;
+    if (!img || typeof ResizeObserver === "undefined") return undefined;
+    const observer = new ResizeObserver(() => redraw());
+    observer.observe(img);
+    return () => observer.disconnect();
+  }, [redraw, previewUrl]);
 
   const analyzeTargetFile = useCallback(
     async (targetFile) => {
@@ -88,7 +107,6 @@ export default function ImageViewport({
     setFile(picked);
     setLastData(null);
     setHoveredIndex(-1);
-    setNaturalSize({ width: 0, height: 0 });
     onResult?.(null);
     const nextUrl = URL.createObjectURL(picked);
     setPreviewUrl(nextUrl);
@@ -123,17 +141,11 @@ export default function ImageViewport({
     }
   };
 
-  const findHitDetection = (clientX, clientY) => {
+  const findHit = (clientX, clientY) => {
     const canvas = canvasRef.current;
     if (!canvas || !lastData?.detections?.length) return -1;
     const rect = canvas.getBoundingClientRect();
-    if (!rect.width || !rect.height) return -1;
-    const x = (clientX - rect.left) * (canvas.width / rect.width);
-    const y = (clientY - rect.top) * (canvas.height / rect.height);
-    const hits = scaleDetectionBoxes(canvas.width, canvas.height, lastData)
-      .filter((b) => x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2)
-      .sort((a, b) => a.w * a.h - b.w * b.h);
-    return hits.length ? hits[0].idx : -1;
+    return hitTestDetection(clientX - rect.left, clientY - rect.top, rect.width, rect.height, lastData);
   };
 
   const detections = lastData?.detections || [];
@@ -162,7 +174,7 @@ export default function ImageViewport({
               loadFile(picked);
             }}
           />
-          <span className="max-w-[200px] truncate text-xs text-slate-400">
+          <span className="max-w-[180px] truncate text-xs text-slate-400">
             {file ? file.name : "No file selected"}
           </span>
           {lastData && (
@@ -172,7 +184,9 @@ export default function ImageViewport({
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <OverlayModeToggle mode={overlayMode} onChange={setOverlayMode} />
+
           {file && (
             <button
               type="button"
@@ -196,7 +210,7 @@ export default function ImageViewport({
         </div>
       </div>
 
-      {/* Dropzone & Layered Image + Canvas Overlay */}
+      {/* Dropzone & Layered Image + HiDPI Canvas Overlay */}
       <div
         onDragOver={(e) => {
           e.preventDefault();
@@ -220,25 +234,20 @@ export default function ImageViewport({
               ref={imgRef}
               src={previewUrl}
               alt={file?.name || "Uploaded preview"}
-              onLoad={(e) => {
-                setNaturalSize({
-                  width: e.currentTarget.naturalWidth,
-                  height: e.currentTarget.naturalHeight,
-                });
-              }}
+              onLoad={redraw}
               className="block h-auto max-h-[68vh] w-auto max-w-full select-none"
             />
             <canvas
               ref={canvasRef}
               onMouseMove={(e) => {
-                const hit = findHitDetection(e.clientX, e.clientY);
+                const hit = findHit(e.clientX, e.clientY);
                 if (hit !== hoveredIndex) setHoveredIndex(hit);
               }}
               onMouseLeave={() => {
                 if (hoveredIndex !== -1) setHoveredIndex(-1);
               }}
               onClick={(e) => {
-                const hit = findHitDetection(e.clientX, e.clientY);
+                const hit = findHit(e.clientX, e.clientY);
                 if (hit >= 0 && lastData?.detections?.[hit]) {
                   onSelectDetection?.(hit, lastData.detections[hit]);
                 }
@@ -246,6 +255,12 @@ export default function ImageViewport({
               style={{ cursor: hoveredIndex >= 0 ? "pointer" : "default" }}
               className="absolute inset-0 h-full w-full"
             />
+            {loading && (
+              <div className="pointer-events-none absolute left-3 top-3 flex items-center gap-2 rounded-full border border-amber-400/40 bg-[#07090f]/90 px-3 py-1.5 text-xs font-medium text-amber-300 shadow-lg backdrop-blur">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Analyzing image...
+              </div>
+            )}
           </div>
         ) : (
           <button
@@ -266,40 +281,14 @@ export default function ImageViewport({
         )}
       </div>
 
-      {/* Inline Detected Objects Strip */}
-      {detections.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-800/80 bg-[#07090f] px-3 py-2">
-          <span className="mr-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            Detected:
-          </span>
-          {detections.map((d, idx) => {
-            const isHighlighted = Boolean(d.is_target_match) || selectedIndices.has(idx);
-            const dotColor = getDetectionColor(d.label, isHighlighted).hex;
-            const conf = d.confidence == null ? "" : ` ${Math.round(d.confidence * 100)}%`;
-            return (
-              <button
-                key={`${d.label}-${idx}`}
-                type="button"
-                onMouseEnter={() => setHoveredIndex(idx)}
-                onMouseLeave={() => setHoveredIndex(-1)}
-                onClick={() => onSelectDetection?.(idx, d)}
-                className={`flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
-                  isHighlighted
-                    ? "border-amber-400/60 bg-amber-400/15 text-amber-200"
-                    : "border-slate-700/80 bg-slate-900 text-slate-200 hover:border-slate-500"
-                }`}
-              >
-                <span
-                  className="h-2 w-2 rounded-full"
-                  style={{ backgroundColor: dotColor }}
-                />
-                <span>{d.label}</span>
-                {conf && <span className="font-mono text-[10px] text-slate-400">{conf}</span>}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <DetectedChipsBar
+        detections={detections}
+        isHighlightedFn={(idx, d) =>
+          Boolean(d.is_target_match) || selectedIndices.has(idx) || idx === hoveredIndex
+        }
+        onHoverIndex={setHoveredIndex}
+        onSelectDetection={onSelectDetection}
+      />
     </div>
   );
 }
